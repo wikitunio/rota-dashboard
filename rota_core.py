@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from datetime import timezone
 from email.message import EmailMessage
+from email.utils import formataddr
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
@@ -27,6 +28,7 @@ from openpyxl import load_workbook
 # Configuration
 # --------------------------------------------------------------------------- #
 APP_TITLE = "Engineers Shift Rota"
+EMAIL_SENDER_NAME = "Shift Engineer Rota"
 SHEET_NAME = "Rota"
 TZ = ZoneInfo(os.environ.get("ROTA_TZ", "Asia/Karachi"))
 
@@ -310,8 +312,52 @@ def build_ics(df: pd.DataFrame, engineers: list[str], start, end, times: dict,
 
 
 # --------------------------------------------------------------------------- #
-# E-mail builders (Daily Team Rota & Personal Engineer Schedule)
+# Outlook-Safe, Modern HTML Email Templates
 # --------------------------------------------------------------------------- #
+def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None = None) -> str:
+    """Wrap email content in a clean, Outlook/Gmail-compatible table layout."""
+    cta_block = ""
+    if app_url:
+        safe_url = html.escape(app_url)
+        cta_block = (
+            '<tr><td style="padding:20px 28px 6px 28px;text-align:center;">'
+            '<table role="presentation" cellspacing="0" cellpadding="0" border="0" align="center">'
+            '<tr><td style="border-radius:6px;background-color:#1F3864;">'
+            f'<a href="{safe_url}" target="_blank" style="display:inline-block;padding:12px 26px;'
+            'font-family:Segoe UI,Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
+            'color:#ffffff;text-decoration:none;border-radius:6px;">Open Live Shift Dashboard &rarr;</a>'
+            '</td></tr></table></td></tr>'
+        )
+
+    return (
+        '<!DOCTYPE html><html><head><meta charset="utf-8"></head>'
+        '<body style="margin:0;padding:0;background-color:#EEF2F7;font-family:Segoe UI,Arial,Helvetica,sans-serif;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#EEF2F7;padding:24px 12px;">'
+        '<tr><td align="center">'
+        '<table role="presentation" width="640" cellspacing="0" cellpadding="0" border="0" '
+        'style="max-width:640px;width:100%;background-color:#ffffff;border:1px solid #D5DEE9;border-radius:10px;overflow:hidden;">'
+        # Header Banner (Table-based for full Outlook desktop support)
+        '<tr><td style="background-color:#1F3864;padding:22px 28px;border-bottom:4px solid #1B7F8C;">'
+        '<div style="font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#8ED1DC;margin-bottom:4px;">'
+        'Plant Operations &bull; Urea &amp; Ammonia Unit</div>'
+        f'<div style="font-size:21px;font-weight:700;color:#ffffff;line-height:1.25;">{html.escape(title)}</div>'
+        f'<div style="font-size:13px;color:#D8E2F0;margin-top:5px;">{html.escape(subtitle)}</div>'
+        '</td></tr>'
+        # Main Body
+        f'<tr><td style="padding:22px 28px 10px 28px;">{inner_html}</td></tr>'
+        # Optional CTA Button
+        f'{cta_block}'
+        # Footer
+        '<tr><td style="padding:18px 28px 22px 28px;">'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-top:1px solid #E2E8F0;padding-top:14px;">'
+        '<tr><td style="font-size:12px;color:#64748B;line-height:1.5;">'
+        'Sent automatically by <strong style="color:#1F3864;">Shift Engineer Rota</strong><br>'
+        'Created by <strong>Waqar Ahmed Tunio</strong> (ahmed.waqar@agritech.com.pk)'
+        '</td></tr></table></td></tr>'
+        '</table></td></tr></table></body></html>'
+    )
+
+
 def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None = None):
     """Return (subject, plain_text, html) for the daily team duty rota."""
     order = {e: i for i, e in enumerate(engineers)}
@@ -321,100 +367,236 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
     tom_n = names_by_code(df, tomorrow, order)
     has_tom = any(tom_n[c] for c in SHIFTS)
     nice = f"{day:%A, %d %B %Y}"
-    subject = f"Duty Rota - {day:%a %d %b %Y}"
+    subject = f"Daily Duty Rota - {day:%a %d %b %Y}"
     gaps = [SHIFTS[c][0] for c in ("M", "E", "N") if not today_n[c]]
 
+    # Plain text fallback
     lines = [f"{APP_TITLE} - {nice}", ""]
     for c in SHIFTS:
         lines.append(f"{SHIFTS[c][0]:<9}: " + (", ".join(today_n[c]) or ("NOT ASSIGNED" if c in "MEN" else "-")))
     if gaps:
-        lines += ["", "WARNING - no one assigned: " + ", ".join(gaps)]
+        lines += ["", "WARNING - No one assigned: " + ", ".join(gaps)]
     if has_tom:
         lines += ["", f"Tomorrow ({tomorrow:%a %d %b}):"]
         lines += [f"  {SHIFTS[c][0]}: " + (", ".join(tom_n[c]) or "-") for c in DUTY]
     if app_url:
-        lines += ["", f"Full rota: {app_url}"]
+        lines += ["", f"Live Dashboard: {app_url}"]
     text = "\n".join(lines)
 
-    rows = ""
+    # HTML Body
+    warn_html = ""
+    if gaps:
+        warn_html = (
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin-bottom:16px;">'
+            '<tr><td style="background-color:#FEF2F2;border-left:4px solid #DC2626;padding:11px 14px;'
+            'font-size:13px;font-weight:700;color:#991B1B;border-radius:4px;">'
+            f'Coverage Alert &mdash; No engineer assigned for: {html.escape(", ".join(gaps))}'
+            '</td></tr></table>'
+        )
+
+    rows_html = ""
     for c in SHIFTS:
         lab, col, fg, _ = SHIFTS[c]
+        t_hint = f"{DEFAULT_SHIFT_TIMES[c][0]}&ndash;{DEFAULT_SHIFT_TIMES[c][1]}" if c in DEFAULT_SHIFT_TIMES else "Off Duty"
         n = today_n[c]
         if n:
-            cell = "<br>".join(f'<span style="font-weight:600">{html.escape(x)}</span>' for x in n)
+            pills = " ".join(
+                f'<span style="display:inline-block;background-color:#F1F5F9;border:1px solid #CBD5E1;'
+                f'color:#0F172A;font-weight:600;font-size:13px;padding:4px 10px;border-radius:5px;margin:2px 4px 2px 0;">'
+                f'{html.escape(x)}</span>'
+                for x in n
+            )
+            cell = pills
         elif c in "MEN":
-            cell = '<span style="color:#B3261E;font-weight:700">Not assigned</span>'
+            cell = '<span style="color:#DC2626;font-weight:700;font-size:13px;">Not Assigned</span>'
         else:
-            cell = '<span style="color:#8a94a0">-</span>'
-        rows += (f'<tr><td style="background:{col};color:{fg};font-weight:700;padding:10px 14px;width:110px;'
-                 f'border-bottom:2px solid #fff">{lab}</td>'
-                 f'<td style="padding:10px 14px;border-bottom:1px solid #e8ecf2;font-size:14px;color:#1B2430">{cell}</td></tr>')
-    warn = ""
-    if gaps:
-        warn = ('<div style="background:#FDECEA;color:#B3261E;padding:10px 14px;border-radius:8px;margin:12px 0;'
-                f'font-weight:600">No one assigned: {", ".join(gaps)}</div>')
+            cell = '<span style="color:#94A3B8;font-size:13px;">&mdash;</span>'
+
+        rows_html += (
+            '<tr>'
+            f'<td width="150" style="padding:11px 14px;border-bottom:1px solid #E2E8F0;vertical-align:middle;">'
+            f'<span style="display:inline-block;background-color:{col};color:{fg};font-weight:700;font-size:12px;'
+            f'padding:4px 10px;border-radius:5px;min-width:74px;text-align:center;">{lab}</span>'
+            f'<div style="font-size:11px;color:#64748B;margin-top:3px;">{t_hint}</div>'
+            '</td>'
+            f'<td style="padding:11px 14px;border-bottom:1px solid #E2E8F0;vertical-align:middle;">{cell}</td>'
+            '</tr>'
+        )
+
+    table_html = (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="border:1px solid #E2E8F0;border-radius:8px;border-collapse:collapse;">'
+        '<thead><tr>'
+        '<th align="left" style="background-color:#F8FAFC;color:#334155;font-size:11px;text-transform:uppercase;'
+        'letter-spacing:0.6px;padding:10px 14px;border-bottom:2px solid #CBD5E1;">Shift</th>'
+        '<th align="left" style="background-color:#F8FAFC;color:#334155;font-size:11px;text-transform:uppercase;'
+        'letter-spacing:0.6px;padding:10px 14px;border-bottom:2px solid #CBD5E1;">Assigned Engineers</th>'
+        '</tr></thead>'
+        f'<tbody>{rows_html}</tbody></table>'
+    )
+
     tom_html = ""
     if has_tom:
-        items = "".join(f'<div style="margin:2px 0"><b>{SHIFTS[c][0]}:</b> {html.escape(", ".join(tom_n[c]) or "-")}</div>'
-                        for c in DUTY)
-        tom_html = (f'<div style="margin-top:16px;padding:12px 14px;background:#F4F6FA;border-radius:8px;'
-                    f'font-size:13px;color:#33404d"><div style="font-weight:700;margin-bottom:4px">'
-                    f'Tomorrow ({tomorrow:%a %d %b})</div>{items}</div>')
-    link = (f'<p style="margin:16px 0 0"><a href="{html.escape(app_url)}" style="background:#1F3864;color:#fff;'
-            f'padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600">Open full rota</a></p>'
-            if app_url else "")
-    body = (f'<div style="font-family:Arial,Helvetica,sans-serif;max-width:560px;margin:auto;background:#fff;'
-            f'border:1px solid #e1e6ee;border-radius:12px;overflow:hidden">'
-            f'<div style="background:#1F3864;color:#fff;padding:16px 20px"><div style="font-size:18px;font-weight:700">'
-            f'{APP_TITLE}</div><div style="opacity:.85;font-size:13px;margin-top:2px">{nice}</div></div>'
-            f'<div style="padding:16px 20px">{warn}<table cellspacing="0" cellpadding="0" style="width:100%;'
-            f'border-collapse:collapse">{rows}</table>{tom_html}{link}</div></div>')
+        tom_rows = ""
+        for c in DUTY:
+            names_str = html.escape(", ".join(tom_n[c])) if tom_n[c] else '<span style="color:#DC2626;">Not assigned</span>'
+            tom_rows += (
+                f'<tr><td style="padding:4px 0;font-size:13px;color:#475569;width:110px;"><strong>{SHIFTS[c][0]}:</strong></td>'
+                f'<td style="padding:4px 0;font-size:13px;color:#0F172A;">{names_str}</td></tr>'
+            )
+        tom_html = (
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+            'style="margin-top:18px;background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:14px 16px;">'
+            f'<tr><td colspan="2" style="font-size:13px;font-weight:700;color:#1F3864;padding-bottom:6px;">'
+            f'Tomorrow Preview &mdash; {tomorrow:%A, %d %b %Y}</td></tr>'
+            f'{tom_rows}</table>'
+        )
+
+    body = _email_shell("Daily Shift Duty Rota", nice, warn_html + table_html + tom_html, app_url)
+    return subject, text, body
+
+
+def build_weekly_email(df: pd.DataFrame, engineers: list[str], week_start, app_url: str | None = None):
+    """Return (subject, plain_text, html) for the full week rota (Monday to Sunday)."""
+    order = {e: i for i, e in enumerate(engineers)}
+    s = pd.Timestamp(week_start)
+    # Snap to Monday if not already Monday
+    monday = s - pd.Timedelta(days=s.weekday())
+    sunday = monday + pd.Timedelta(days=6)
+    days_list = [monday + pd.Timedelta(days=i) for i in range(7)]
+
+    subject = f"Weekly Shift Rota ({monday:%d %b} - {sunday:%d %b %Y})"
+    subtitle = f"Monday, {monday:%d %B %Y} to Sunday, {sunday:%d %B %Y}"
+
+    # Plain text fallback
+    lines = [f"{APP_TITLE} - Weekly Schedule ({monday:%d %b} to {sunday:%d %b %Y})", ""]
+    for d in days_list:
+        by_c = names_by_code(df, d, order)
+        parts = [f"{SHIFTS[c][0]}: {', '.join(by_c[c]) or '-'}" for c in DUTY]
+        lines.append(f"{d:%a %d %b}: " + " | ".join(parts))
+    if app_url:
+        lines += ["", f"Live Dashboard: {app_url}"]
+    text = "\n".join(lines)
+
+    # HTML Matrix Table (Days as rows, Shift categories as columns)
+    header_cells = (
+        '<th align="left" style="background-color:#1F3864;color:#ffffff;font-size:11px;text-transform:uppercase;'
+        'letter-spacing:0.5px;padding:10px 10px;border:1px solid #1F3864;">Day / Date</th>'
+    )
+    for c in SHIFTS:
+        lab, col, fg, _ = SHIFTS[c]
+        header_cells += (
+            f'<th align="center" style="background-color:{col};color:{fg};font-size:11px;text-transform:uppercase;'
+            f'letter-spacing:0.4px;padding:10px 8px;border:1px solid #CBD5E1;">{lab}</th>'
+        )
+
+    body_rows = ""
+    for idx, d in enumerate(days_list):
+        by_c = names_by_code(df, d, order)
+        row_bg = "#F8FAFC" if idx % 2 == 1 else "#FFFFFF"
+        is_weekend = d.weekday() in WEEKEND_DAYS
+        date_color = "#1F3864" if is_weekend else "#0F172A"
+
+        tds = (
+            f'<td style="padding:9px 10px;border:1px solid #E2E8F0;background-color:{row_bg};white-space:nowrap;">'
+            f'<div style="font-weight:700;font-size:12px;color:{date_color};">{d:%a}</div>'
+            f'<div style="font-size:11px;color:#64748B;">{d:%d %b}</div>'
+            '</td>'
+        )
+        for c in SHIFTS:
+            names = by_c[c]
+            if names:
+                cell_txt = "<br>".join(f'<span style="font-weight:600;color:#0F172A;">{html.escape(n)}</span>' for n in names)
+                cell_bg = row_bg
+            elif c in ("M", "E", "N"):
+                cell_txt = '<span style="color:#DC2626;font-weight:700;font-size:11px;">Unassigned</span>'
+                cell_bg = "#FEF2F2"
+            else:
+                cell_txt = '<span style="color:#94A3B8;">&mdash;</span>'
+                cell_bg = row_bg
+            tds += (
+                f'<td align="center" style="padding:8px 7px;border:1px solid #E2E8F0;'
+                f'background-color:{cell_bg};font-size:12px;line-height:1.35;">{cell_txt}</td>'
+            )
+        body_rows += f"<tr>{tds}</tr>"
+
+    legend_html = (
+        '<div style="margin-bottom:12px;font-size:12px;color:#475569;">'
+        '<strong>Shift Timings:</strong> Morning (06:00&ndash;14:00) &bull; Evening (14:00&ndash;22:00) &bull; '
+        'Night (22:00&ndash;06:00) &bull; General (08:00&ndash;16:00)'
+        '</div>'
+    )
+    table_html = (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="border-collapse:collapse;border:1px solid #CBD5E1;">'
+        f'<thead><tr>{header_cells}</tr></thead>'
+        f'<tbody>{body_rows}</tbody></table>'
+    )
+
+    body = _email_shell("Weekly Engineers Shift Rota", subtitle, legend_html + table_html, app_url)
     return subject, text, body
 
 
 def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int = 7, app_url: str | None = None):
-    """Return (subject, plain_text, html) for a specific engineer's upcoming schedule."""
+    """Return (subject, plain_text, html) for a specific engineer's schedule (default Mon-Sun week)."""
     s = pd.Timestamp(start_day)
     e = s + pd.Timedelta(days=days - 1)
     sub_df = df[(df["engineer"] == engineer) & (df["date"] >= s) & (df["date"] <= e)].sort_values("date")
 
     subject = f"Your Shift Schedule ({s:%d %b} - {e:%d %b %Y}) - {engineer}"
+    subtitle = f"Assigned Rota for {engineer} ({s:%d %b %Y} to {e:%d %b %Y})"
+
     lines = [f"Hi {engineer},", "", f"Here is your shift rota from {s:%d %b %Y} to {e:%d %b %Y}:", ""]
     rows_html = ""
-    for r in sub_df.itertuples():
+    for idx, r in enumerate(sub_df.itertuples()):
         lab, col, fg, _ = SHIFTS[r.code]
-        t_str = f" ({DEFAULT_SHIFT_TIMES[r.code][0]} - {DEFAULT_SHIFT_TIMES[r.code][1]})" if r.code in DEFAULT_SHIFT_TIMES else ""
-        lines.append(f"  {r.date:%a %d %b %Y}: {lab}{t_str}")
+        t_str = f"{DEFAULT_SHIFT_TIMES[r.code][0]} - {DEFAULT_SHIFT_TIMES[r.code][1]}" if r.code in DEFAULT_SHIFT_TIMES else "Off Duty"
+        lines.append(f"  {r.date:%a %d %b %Y}: {lab} ({t_str})")
+        row_bg = "#F8FAFC" if idx % 2 == 1 else "#FFFFFF"
         rows_html += (
-            f'<tr><td style="padding:9px 12px;border-bottom:1px solid #e8ecf2;font-weight:600;color:#1B2430">{r.date:%a, %d %b %Y}</td>'
-            f'<td style="padding:9px 12px;border-bottom:1px solid #e8ecf2">'
-            f'<span style="background:{col};color:{fg};padding:4px 10px;border-radius:6px;font-weight:700;font-size:12px">{lab}</span>'
-            f'<span style="color:#5b6775;font-size:12px;margin-left:8px">{t_str.strip()}</span></td></tr>'
+            f'<tr>'
+            f'<td style="padding:10px 14px;border-bottom:1px solid #E2E8F0;background-color:{row_bg};font-weight:600;font-size:13px;color:#0F172A;">'
+            f'{r.date:%A, %d %b %Y}</td>'
+            f'<td style="padding:10px 14px;border-bottom:1px solid #E2E8F0;background-color:{row_bg};">'
+            f'<span style="display:inline-block;background-color:{col};color:{fg};padding:4px 10px;border-radius:5px;font-weight:700;font-size:12px;">{lab}</span>'
+            '</td>'
+            f'<td style="padding:10px 14px;border-bottom:1px solid #E2E8F0;background-color:{row_bg};font-size:13px;color:#475569;">'
+            f'{t_str}</td>'
+            f'</tr>'
         )
     if sub_df.empty:
         lines.append("  No shifts scheduled in this window.")
-        rows_html = '<tr><td colspan="2" style="padding:12px;color:#5b6775">No shifts scheduled in this window.</td></tr>'
+        rows_html = '<tr><td colspan="3" style="padding:14px;color:#64748B;font-size:13px;">No shifts scheduled in this date window.</td></tr>'
 
     if app_url:
         lines += ["", f"View live dashboard: {app_url}"]
-    link = (f'<p style="margin:16px 0 0"><a href="{html.escape(app_url)}" style="background:#1F3864;color:#fff;'
-            f'padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600">Open Live Rota</a></p>'
-            if app_url else "")
-    body = (f'<div style="font-family:Arial,Helvetica,sans-serif;max-width:540px;margin:auto;background:#fff;'
-            f'border:1px solid #e1e6ee;border-radius:12px;overflow:hidden">'
-            f'<div style="background:#1F3864;color:#fff;padding:16px 20px"><div style="font-size:18px;font-weight:700">'
-            f'Shift Schedule · {html.escape(engineer)}</div><div style="opacity:.85;font-size:13px;margin-top:2px">'
-            f'{s:%d %b %Y} – {e:%d %b %Y}</div></div>'
-            f'<div style="padding:16px 20px"><table cellspacing="0" cellpadding="0" style="width:100%;'
-            f'border-collapse:collapse">{rows_html}</table>{link}</div></div>')
+
+    intro_html = (
+        f'<p style="margin:0 0 14px 0;font-size:14px;color:#1E293B;line-height:1.5;">'
+        f'Hello <strong>{html.escape(engineer)}</strong>, please find your upcoming shift schedule below:</p>'
+    )
+    table_html = (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        'style="border:1px solid #E2E8F0;border-collapse:collapse;">'
+        '<thead><tr>'
+        '<th align="left" style="background-color:#F8FAFC;color:#334155;font-size:11px;text-transform:uppercase;padding:10px 14px;border-bottom:2px solid #CBD5E1;">Date</th>'
+        '<th align="left" style="background-color:#F8FAFC;color:#334155;font-size:11px;text-transform:uppercase;padding:10px 14px;border-bottom:2px solid #CBD5E1;">Shift</th>'
+        '<th align="left" style="background-color:#F8FAFC;color:#334155;font-size:11px;text-transform:uppercase;padding:10px 14px;border-bottom:2px solid #CBD5E1;">Timings</th>'
+        '</tr></thead>'
+        f'<tbody>{rows_html}</tbody></table>'
+    )
+
+    body = _email_shell(f"Shift Schedule: {engineer}", subtitle, intro_html + table_html, app_url)
     return subject, "\n".join(lines), body
 
 
 def send_email(cfg: dict, recipients: list[str], subject: str, text: str, html_body: str) -> None:
-    """Send email via SMTP (supports Gmail App Password on smtp.gmail.com:587/465)."""
+    """Send email via SMTP with display name 'Shift Engineer Rota'."""
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = cfg.get("sender") or cfg["user"]
+    sender_email = (cfg.get("sender") or cfg["user"]).strip()
+    sender_name = (cfg.get("sender_name") or EMAIL_SENDER_NAME).strip()
+    msg["From"] = formataddr((sender_name, sender_email))
     msg["To"] = ", ".join(recipients)
     msg.set_content(text)
     msg.add_alternative(html_body, subtype="html")

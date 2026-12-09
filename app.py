@@ -6,7 +6,7 @@ Layout:
 - Secondary views (Date Range, Full Matrix, Calendar Export, Admin Panel) neatly tucked at the bottom
 - Hidden Admin Login (accessible via subtle bottom trigger or ?admin=1) unlocking:
     1) Workload Fairness analytics
-    2) One-click Gmail auto-dispatch by selecting/entering an engineer's name or email
+    2) One-click Gmail auto-dispatch (Individual Schedule, Full Week Mon–Sun Rota, or Daily Team Rota)
 - Author attribution footer: Created by "Waqar Ahmed Tunio (ahmed.waqar@agritech.com.pk)"
 """
 from __future__ import annotations
@@ -20,8 +20,8 @@ import pandas as pd
 import streamlit as st
 
 from rota_core import (
-    APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, OFF, SHIFTS, TZ,
-    balance_flags, balance_score, build_email, build_ics, build_personal_email,
+    APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, EMAIL_SENDER_NAME, OFF, SHIFTS, TZ,
+    balance_flags, balance_score, build_email, build_ics, build_personal_email, build_weekly_email,
     download_bytes, names_by_code, parse_rota, send_email, workload_stats,
 )
 
@@ -629,20 +629,23 @@ if st.session_state["is_admin"]:
                     )
                 st.markdown(fairness_table(stats), unsafe_allow_html=True)
 
-                # Native lightweight Streamlit bar chart (no heavy Altair overhead)
                 metric = st.selectbox("Compare metric", ["Duty days", "Night", "Weekend duty", "Longest streak"], index=0)
                 st.bar_chart(stats.set_index("Engineer")[metric], height=260)
 
         # --- Subtab B: One-Click Gmail Dispatch
         with admin_sub2:
             st.markdown("#### Quick Auto-Email via Gmail")
-            st.caption("Enter your Gmail address & Google App Password once below (or store in `.streamlit/secrets.toml` as `SMTP_USER` and `SMTP_PASSWORD`).")
+            st.caption(
+                f"Emails are sent with display name **{EMAIL_SENDER_NAME}**. "
+                "Enter your Gmail address & Google App Password below (or store in `.streamlit/secrets.toml` as `SMTP_USER` and `SMTP_PASSWORD`)."
+            )
 
             g1, g2 = st.columns(2)
             with g1:
                 gmail_user = st.text_input(
                     "Sender Gmail Address",
-                    value=st.session_state.get("gmail_user", secret("SMTP_USER", "ahmed.waqar@agritech.com.pk")),
+                    value=st.session_state.get("gmail_user", secret("SMTP_USER", "")),
+                    placeholder="e.g. urea.leave@gmail.com",
                     key="gmail_user_in",
                 )
             with g2:
@@ -659,29 +662,85 @@ if st.session_state["is_admin"]:
             st.markdown("---")
             mode = st.radio(
                 "Email Type",
-                ["Individual Engineer Schedule (7 Days)", "Full Daily Team Rota"],
+                [
+                    "Full Week Team Rota (Monday to Sunday)",
+                    "Individual Engineer Schedule (Monday to Sunday)",
+                    "Full Daily Team Rota",
+                ],
                 horizontal=True,
             )
 
-            e_col1, e_col2, e_col3 = st.columns([1.3, 1.5, 1])
-            with e_col1:
-                selected_eng = st.selectbox("Select Engineer", ["— Custom / Manual Email —"] + engineers)
-            with e_col2:
-                default_to = DEFAULT_EMAIL_MAP.get(selected_eng, "") if selected_eng != "— Custom / Manual Email —" else ""
-                recipient_input = st.text_input(
-                    "Engineer Name or Email Address",
-                    value=default_to,
-                    placeholder="e.g. engineer@agritech.com.pk",
-                )
-            with e_col3:
-                send_date = st.date_input(
-                    "Start / Rota Date",
-                    value=min(max(now.date(), dmin), dmax),
-                    min_value=dmin,
-                    max_value=dmax,
-                    format="DD/MM/YYYY",
-                    key="admin_mail_date",
-                )
+            default_monday = min(max(now.date() - timedelta(days=now.weekday()), dmin), dmax)
+            app_url = secret("APP_URL")
+
+            if mode.startswith("Individual"):
+                e_col1, e_col2, e_col3 = st.columns([1.3, 1.5, 1])
+                with e_col1:
+                    selected_eng = st.selectbox("Select Engineer", ["— Custom / Manual Email —"] + engineers)
+                with e_col2:
+                    default_to = DEFAULT_EMAIL_MAP.get(selected_eng, "") if selected_eng != "— Custom / Manual Email —" else ""
+                    recipient_input = st.text_input(
+                        "Engineer Name or Email Address",
+                        value=default_to,
+                        placeholder="e.g. engineer@agritech.com.pk",
+                    )
+                with e_col3:
+                    send_date = st.date_input(
+                        "Week Starting (Monday)",
+                        value=default_monday,
+                        min_value=dmin,
+                        max_value=dmax,
+                        format="DD/MM/YYYY",
+                        key="admin_ind_date",
+                    )
+                wk_monday = send_date - timedelta(days=send_date.weekday())
+                if send_date != wk_monday:
+                    st.caption(f"Aligned to week: **Monday, {wk_monday:%d %b %Y}** to **Sunday, {wk_monday + timedelta(days=6):%d %b %Y}**")
+
+                target_name = selected_eng if selected_eng != "— Custom / Manual Email —" else (recipient_input.strip() or "Engineer")
+                subj, txt_body, html_body = build_personal_email(df, target_name, pd.Timestamp(wk_monday), days=7, app_url=app_url or None)
+
+            elif mode.startswith("Full Week"):
+                w_col1, w_col2 = st.columns([1.8, 1])
+                with w_col1:
+                    recipient_input = st.text_input(
+                        "Recipient Email Address(es) (comma-separated)",
+                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
+                    )
+                with w_col2:
+                    send_date = st.date_input(
+                        "Week Starting (Monday)",
+                        value=default_monday,
+                        min_value=dmin,
+                        max_value=dmax,
+                        format="DD/MM/YYYY",
+                        key="admin_wk_date",
+                    )
+                wk_monday = send_date - timedelta(days=send_date.weekday())
+                if send_date != wk_monday:
+                    st.caption(f"Aligned to week: **Monday, {wk_monday:%d %b %Y}** to **Sunday, {wk_monday + timedelta(days=6):%d %b %Y}**")
+
+                subj, txt_body, html_body = build_weekly_email(df, engineers, pd.Timestamp(wk_monday), app_url or None)
+
+            else:
+                d_col1, d_col2 = st.columns([1.8, 1])
+                with d_col1:
+                    recipient_input = st.text_input(
+                        "Recipient Email Address(es) (comma-separated)",
+                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
+                    )
+                with d_col2:
+                    send_date = st.date_input(
+                        "Rota Date",
+                        value=min(max(now.date(), dmin), dmax),
+                        min_value=dmin,
+                        max_value=dmax,
+                        format="DD/MM/YYYY",
+                        key="admin_day_date",
+                    )
+                subj, txt_body, html_body = build_email(df, engineers, pd.Timestamp(send_date), app_url or None)
 
             # Resolve recipient email if user typed a known name
             resolved_email = recipient_input.strip()
@@ -690,15 +749,8 @@ if st.session_state["is_admin"]:
                 if matched:
                     resolved_email = matched
 
-            app_url = secret("APP_URL")
-            if mode.startswith("Individual"):
-                target_name = selected_eng if selected_eng != "— Custom / Manual Email —" else (recipient_input.strip() or "Engineer")
-                subj, txt_body, html_body = build_personal_email(df, target_name, pd.Timestamp(send_date), days=7, app_url=app_url or None)
-            else:
-                subj, txt_body, html_body = build_email(df, engineers, pd.Timestamp(send_date), app_url or None)
-
-            with st.expander("Preview Email Content", expanded=False):
-                st.caption(f"**To:** {resolved_email or '(enter email above)'} | **Subject:** {subj}")
+            with st.expander("Preview Email Design", expanded=True):
+                st.caption(f"**From:** {EMAIL_SENDER_NAME} <{st.session_state['gmail_user'] or 'sender@gmail.com'}>  |  **To:** {resolved_email or '(enter email above)'}  |  **Subject:** {subj}")
                 st.markdown(html_body, unsafe_allow_html=True)
 
             if st.button("📨 Send Email Now", type="primary"):
@@ -714,11 +766,12 @@ if st.session_state["is_admin"]:
                         "user": st.session_state["gmail_user"],
                         "password": st.session_state["gmail_pass"],
                         "sender": st.session_state["gmail_user"],
+                        "sender_name": EMAIL_SENDER_NAME,
                     }
                     try:
                         with st.spinner("Sending via Gmail..."):
                             send_email(smtp_cfg, recipients, subj, txt_body, html_body)
-                        st.success(f"Email successfully sent to {', '.join(recipients)}!")
+                        st.success(f"Email successfully sent as '{EMAIL_SENDER_NAME}' to {', '.join(recipients)}!")
                     except Exception as e:
                         st.error(f"Gmail send failed: {e}")
 
