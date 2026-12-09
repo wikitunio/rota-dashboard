@@ -244,8 +244,7 @@ def balance_score(stats: pd.DataFrame) -> float | None:
 # Calendar export (.ics)
 # --------------------------------------------------------------------------- #
 def _ics_escape(s: str) -> str:
-    return s.replace("\", "\\").replace(";", "\;").replace(",", "\,").replace("
-", "\n")
+    return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 
 def _fold(line: str) -> str:
@@ -259,8 +258,7 @@ def _fold(line: str) -> str:
             cur += ch
             curlen += n
     parts.append(cur)
-    return "
-".join(parts)
+    return "\r\n".join(parts)
 
 
 def _hm(s: str) -> dtime:
@@ -308,9 +306,7 @@ def build_ics(df: pd.DataFrame, engineers: list[str], start, end, times: dict,
                     f"DTSTART;VALUE=DATE:{d:%Y%m%d}", f"DTEND;VALUE=DATE:{nxt:%Y%m%d}",
                     f"SUMMARY:{_ics_escape(title)}", "TRANSP:TRANSPARENT", "END:VEVENT"]
     out.append("END:VCALENDAR")
-    return ("
-".join(_fold(x) for x in out) + "
-").encode("utf-8")
+    return ("\r\n".join(_fold(x) for x in out) + "\r\n").encode("utf-8")
 
 
 # --------------------------------------------------------------------------- #
@@ -338,8 +334,7 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
         lines += [f"  {SHIFTS[c][0]}: " + (", ".join(tom_n[c]) or "-") for c in DUTY]
     if app_url:
         lines += ["", f"Full rota: {app_url}"]
-    text = "
-".join(lines)
+    text = "\n".join(lines)
 
     rows = ""
     for c in SHIFTS:
@@ -412,8 +407,7 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
             f'{s:%d %b %Y} – {e:%d %b %Y}</div></div>'
             f'<div style="padding:16px 20px"><table cellspacing="0" cellpadding="0" style="width:100%;'
             f'border-collapse:collapse">{rows_html}</table>{link}</div></div>')
-    return subject, "
-".join(lines), body
+    return subject, "\n".join(lines), body
 
 
 def send_email(cfg: dict, recipients: list[str], subject: str, text: str, html_body: str) -> None:

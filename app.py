@@ -419,8 +419,7 @@ data, source, loaded_at, err = load_data()
 if st.sidebar.button("🔄 Refresh rota"):
     st.cache_data.clear()
     st.rerun()
-st.sidebar.caption(f"**Source:** {source}  
-**Loaded:** {loaded_at}")
+st.sidebar.caption(f"**Source:** {source}  \n**Loaded:** {loaded_at}")
 if err:
     with st.sidebar.expander("Connection details"):
         st.write(err)
