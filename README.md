@@ -10,7 +10,20 @@ Lightweight, fast-loading Streamlit web dashboard for plant shift operations.
   - **Workload Fairness:** Balance score and shift distribution metrics.
   - **Instant Gmail Dispatch:** Enter your Gmail credentials (or store in `.streamlit/secrets.toml`), select an engineer or enter an email, and send schedules in one click.
   - **Email types:** Full Week Team Rota (Mon–Sun), **Custom Date Range Team Rota** (pick any start/end date, up to 31 days), Individual Engineer Schedule (pick any date range), and Full Daily Team Rota.
-  - **Professional emails:** Every email now opens *"Dear Shift Engineers, please find below the rota from [start date] to [end date]"* (or *"Dear [Name], please find below your rota from … to …"* for individual schedules), with a proper closing and signature.
+  - **Professional emails:** Every email now opens *"Dear Shift Engineers, please find below the rota from [start date] to [end date]"* (or *"Dear [Name], please find below your rota from … to …"* for individual schedules), with a highlighted greeting box, an at-a-glance summary strip (days covered / duty assignments / uncovered shifts), coloured shift-timing pills, and a teal "Open Live Shift Dashboard" button. Footer reads *"Sent automatically by Shift Rota System"*.
+
+## Engineer emails
+
+Team rota emails go to all six engineers by default; individual schedules use the matching address:
+
+| Engineer | Email |
+| --- | --- |
+| Waqar Ahmed | ahmed.waqar@pafl.com.pk |
+| Muhammad Aaliyan | muhammad.aaliyan@pafl.com.pk |
+| Hammad Ahmad | hammad.ahmad@pafl.com.pk |
+| Noor Khan | noor.khan@pafl.com.pk |
+| Azaam Azfar | azaam.azfar@pafl.com.pk |
+| Ihsaan Iqbal | ihsaan.iqbal@pafl.com.pk |
 
 ## Keep the app awake
 

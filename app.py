@@ -409,10 +409,18 @@ if "is_admin" not in st.session_state:
 if "show_admin_login" not in st.session_state:
     st.session_state["show_admin_login"] = st.query_params.get("admin") == "1"
 
-# Default engineer email directory (editable in Admin panel or Secrets)
+# Engineer email directory — used for individual schedules and as the
+# default recipient list for team rota emails.
 DEFAULT_EMAIL_MAP = {
-    "Waqar Ahmed": "ahmed.waqar@agritech.com.pk",
+    "Waqar Ahmed": "ahmed.waqar@pafl.com.pk",
+    "Muhammad Aaliyan": "muhammad.aaliyan@pafl.com.pk",
+    "Hammad Ahmad": "hammad.ahmad@pafl.com.pk",
+    "Noor Khan": "noor.khan@pafl.com.pk",
+    "Azaam Azfar": "azaam.azfar@pafl.com.pk",
+    "Ihsaan Iqbal": "ihsaan.iqbal@pafl.com.pk",
 }
+# All engineers, in rota order — the default "To" for team rota emails.
+TEAM_EMAILS = ", ".join(DEFAULT_EMAIL_MAP.values())
 
 # --------------------------------------------------------------------------- #
 # Sidebar (Minimal data source controls)
@@ -711,7 +719,7 @@ if st.session_state["is_admin"]:
                 with r_col1:
                     recipient_input = st.text_input(
                         "Recipient Email Address(es) (comma-separated)",
-                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        value=secret("MAIL_TO", TEAM_EMAILS),
                         placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
                         key="admin_range_to",
                     )
@@ -743,7 +751,7 @@ if st.session_state["is_admin"]:
                 with w_col1:
                     recipient_input = st.text_input(
                         "Recipient Email Address(es) (comma-separated)",
-                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        value=secret("MAIL_TO", TEAM_EMAILS),
                         placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
                     )
                 with w_col2:
@@ -766,7 +774,7 @@ if st.session_state["is_admin"]:
                 with d_col1:
                     recipient_input = st.text_input(
                         "Recipient Email Address(es) (comma-separated)",
-                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        value=secret("MAIL_TO", TEAM_EMAILS),
                         placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
                     )
                 with d_col2:

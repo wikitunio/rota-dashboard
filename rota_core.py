@@ -318,11 +318,40 @@ def build_ics(df: pd.DataFrame, engineers: list[str], start, end, times: dict,
 # Outlook-Safe, Modern HTML Email Templates
 # --------------------------------------------------------------------------- #
 def _greeting_html(addressee: str, intro: str) -> str:
-    """Professional opening: 'Dear ..., please find below ...'."""
+    """Professional opening: 'Dear ..., please find below ...' in a highlighted box."""
     return (
-        f'<p style="margin:0 0 8px 0;font-size:14px;color:#0F172A;line-height:1.6;">'
-        f'Dear {html.escape(addressee)},</p>'
-        f'<p style="margin:0 0 16px 0;font-size:14px;color:#1E293B;line-height:1.6;">{intro}</p>'
+        f'<p style="margin:0 0 10px 0;font-size:15px;color:#0F172A;line-height:1.6;">'
+        f'Dear <strong>{html.escape(addressee)}</strong>,</p>'
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 16px 0;">'
+        '<tr><td style="background-color:#EFF6FA;border-left:4px solid #1B7F8C;'
+        'border-radius:0 6px 6px 0;padding:13px 16px;'
+        f'font-size:14px;color:#1E293B;line-height:1.6;">{intro}</td></tr></table>'
+    )
+
+
+def _stat_strip(items: list[tuple[str, str]]) -> str:
+    """A row of small summary cards — the 'at a glance' strip under the greeting.
+
+    Table-based so it renders in Outlook as well as Gmail.
+    Each item is (big value, small label).
+    """
+    cells = "".join(
+        '<td align="center" width="33%" style="background-color:#F8FAFC;'
+        'border:1px solid #E2E8F0;border-radius:8px;padding:12px 8px;">'
+        f'<div style="font-size:22px;font-weight:800;color:#1F3864;line-height:1.1;">{html.escape(value)}</div>'
+        f'<div style="font-size:11px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;'
+        f'color:#64748B;margin-top:4px;">{html.escape(label)}</div></td>'
+        f'<td width="8" style="font-size:0;">&nbsp;</td>' if i < len(items) - 1 else
+        '<td align="center" width="33%" style="background-color:#F8FAFC;'
+        'border:1px solid #E2E8F0;border-radius:8px;padding:12px 8px;">'
+        f'<div style="font-size:22px;font-weight:800;color:#1F3864;line-height:1.1;">{html.escape(value)}</div>'
+        f'<div style="font-size:11px;font-weight:700;letter-spacing:0.6px;text-transform:uppercase;'
+        f'color:#64748B;margin-top:4px;">{html.escape(label)}</div></td>'
+        for i, (value, label) in enumerate(items)
+    )
+    return (
+        '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        f'style="margin:0 0 16px 0;"><tr>{cells}</tr></table>'
     )
 
 
@@ -332,7 +361,7 @@ def _closing_html() -> str:
         'Kindly plan your duties accordingly. In case of any change or swap, '
         'please inform the shift in-charge in advance.</p>'
         '<p style="margin:14px 0 0 0;font-size:14px;color:#1E293B;line-height:1.6;">'
-        'Best regards,<br><strong>Shift Engineer Rota</strong></p>'
+        'Best regards,</p>'
     )
 
 
@@ -344,7 +373,7 @@ def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None
         cta_block = (
             '<tr><td style="padding:20px 28px 6px 28px;text-align:center;">'
             '<table role="presentation" cellspacing="0" cellpadding="0" border="0" align="center">'
-            '<tr><td style="border-radius:6px;background-color:#1F3864;">'
+            '<tr><td style="border-radius:6px;background-color:#1B7F8C;">'
             f'<a href="{safe_url}" target="_blank" style="display:inline-block;padding:12px 26px;'
             'font-family:Segoe UI,Arial,Helvetica,sans-serif;font-size:14px;font-weight:700;'
             'color:#ffffff;text-decoration:none;border-radius:6px;">Open Live Shift Dashboard &rarr;</a>'
@@ -373,7 +402,7 @@ def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None
         '<tr><td align="center" style="padding:18px 28px 22px 28px;">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-top:1px solid #E2E8F0;padding-top:14px;">'
         '<tr><td align="center" style="font-size:12px;color:#64748B;line-height:1.5;text-align:center;">'
-        'Sent automatically by <strong style="color:#1F3864;">Shift Rota System </strong><br>'
+        'Sent automatically by <strong style="color:#1F3864;">Shift Rota System</strong><br>'
         'Created by <a href="https://www.linkedin.com/in/wikitunio" target="_blank" '
         'style="color:#1F3864;font-weight:700;text-decoration:none;">Waqar Ahmed Tunio</a> '
         '(<a href="mailto:ahmed.waqar@agritech.com.pk" style="color:#64748B;text-decoration:none;">ahmed.waqar@agritech.com.pk</a>)'
@@ -413,7 +442,6 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
         "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
         "",
         "Best regards,",
-        "Shift Engineer Rota",
     ]
     if app_url:
         lines += ["", f"Live Dashboard: {app_url}"]
@@ -488,13 +516,19 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
             f'{tom_rows}</table>'
         )
 
+    on_duty = sum(len(today_n[c]) for c in DUTY)
+    stats_html = _stat_strip([
+        (str(on_duty), "Engineers on duty"),
+        (str(len(gaps)), "Uncovered shifts"),
+        (str(len(engineers)), "Engineers in rota"),
+    ])
     greeting = _greeting_html(
         "Shift Engineers",
         f"Please find below the rota for <strong>{html.escape(nice)}</strong>.",
     )
     body = _email_shell(
         "Daily Shift Duty Rota", nice,
-        greeting + warn_html + table_html + tom_html + _closing_html(), app_url,
+        greeting + stats_html + warn_html + table_html + tom_html + _closing_html(), app_url,
     )
     return subject, text, body
 
@@ -530,7 +564,6 @@ def build_range_email(df: pd.DataFrame, engineers: list[str], start, end, app_ur
         "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
         "",
         "Best regards,",
-        "Shift Engineer Rota",
     ]
     if app_url:
         lines += ["", f"Live Dashboard: {app_url}"]
@@ -579,11 +612,29 @@ def build_range_email(df: pd.DataFrame, engineers: list[str], start, end, app_ur
         body_rows += f"<tr>{tds}</tr>"
 
     legend_html = (
-        '<div style="margin-bottom:12px;font-size:12px;color:#475569;">'
-        '<strong>Shift Timings:</strong> Morning (06:00&ndash;14:00) &bull; Evening (14:00&ndash;22:00) &bull; '
-        'Night (22:00&ndash;06:00) &bull; General (08:00&ndash;16:00)'
+        '<div style="margin:0 0 14px 0;font-size:12px;color:#475569;line-height:2;">'
+        '<strong style="color:#1F3864;">Shift Timings:</strong> '
+        '<span style="display:inline-block;background-color:#FEF3C7;border:1px solid #FDE68A;border-radius:20px;'
+        'padding:2px 10px;margin:0 2px;font-weight:600;color:#92400E;">&#9728; Morning 06:00&ndash;14:00</span> '
+        '<span style="display:inline-block;background-color:#FFEDD5;border:1px solid #FED7AA;border-radius:20px;'
+        'padding:2px 10px;margin:0 2px;font-weight:600;color:#9A3412;">&#127747; Evening 14:00&ndash;22:00</span> '
+        '<span style="display:inline-block;background-color:#DBEAFE;border:1px solid #BFDBFE;border-radius:20px;'
+        'padding:2px 10px;margin:0 2px;font-weight:600;color:#1E40AF;">&#9790; Night 22:00&ndash;06:00</span> '
+        '<span style="display:inline-block;background-color:#DCFCE7;border:1px solid #BBF7D0;border-radius:20px;'
+        'padding:2px 10px;margin:0 2px;font-weight:600;color:#166534;">&#127970; General 08:00&ndash;16:00</span>'
         '</div>'
     )
+    _rng = df[(df["date"] >= monday) & (df["date"] <= sunday)]
+    _duty_count = int(_rng["code"].isin(DUTY).sum())
+    _uncovered = sum(
+        1 for d in days_list
+        if any(names_by_code(df, d, order)[c] == [] for c in ("M", "E", "N"))
+    )
+    stats_html = _stat_strip([
+        (str(n_days), "Days covered"),
+        (str(_duty_count), "Duty assignments"),
+        (str(_uncovered), "Uncovered shifts"),
+    ])
     table_html = (
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         'style="border-collapse:collapse;border:1px solid #CBD5E1;">'
@@ -599,7 +650,7 @@ def build_range_email(df: pd.DataFrame, engineers: list[str], start, end, app_ur
     title = "Weekly Engineers Shift Rota" if n_days == 7 else "Engineers Shift Rota"
     body = _email_shell(
         title, subtitle,
-        greeting + legend_html + table_html + _closing_html(), app_url,
+        greeting + stats_html + legend_html + table_html + _closing_html(), app_url,
     )
     return subject, text, body
 
@@ -653,7 +704,6 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
         "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
         "",
         "Best regards,",
-        "Shift Engineer Rota",
     ]
     if app_url:
         lines += ["", f"View live dashboard: {app_url}"]
@@ -674,9 +724,17 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
         f'<tbody>{rows_html}</tbody></table>'
     )
 
+    _duty = int(sub_df["code"].isin(DUTY).sum())
+    _nights = int((sub_df["code"] == "N").sum())
+    _off = int(sub_df["code"].isin(OFF).sum())
+    stats_html = _stat_strip([
+        (str(_duty), "Duty days"),
+        (str(_nights), "Night shifts"),
+        (str(_off), "Rest / leave"),
+    ])
     body = _email_shell(
         f"Shift Schedule: {engineer}", subtitle,
-        intro_html + table_html + _closing_html(), app_url,
+        intro_html + stats_html + table_html + _closing_html(), app_url,
     )
     return subject, "\n".join(lines), body
 
