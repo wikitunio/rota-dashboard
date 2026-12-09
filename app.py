@@ -1,63 +1,34 @@
 """
 Engineers Shift Rota Dashboard  (Streamlit)
 
-Reads the "Rota" sheet of the shared Excel workbook and shows
-  * who is on duty today (Morning / Evening / Night / General, plus Rest & On Leave)
-  * the rota for any selected date range
-  * a roster matrix and workload chart
+Tabs
+  Today / Day view   who is on duty (Morning / Evening / Night / General, Rest, On Leave)
+  Date range         table for any range + CSV and printable PDF
+  Roster & workload  colour matrix and workload chart
+  Fairness           duty / night / weekend balance between engineers
+  Export & share     calendar (.ics) export, daily e-mail, QR code + phone shortcut
 
-Expected "Rota" sheet layout (same as the rota workbook template):
-  header row has "Date" in column A, engineer names from column C onward,
-  optional "Coverage" column after the last engineer; one row per date below it;
-  each engineer cell holds a code:  M, E, N, G, R, L
+Core logic lives in rota_core.py (shared with send_daily_rota.py).
 """
 from __future__ import annotations
 
 import html
-import io
 import os
-import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
-from zoneinfo import ZoneInfo
 
 import altair as alt
 import pandas as pd
-import requests
 import streamlit as st
-from openpyxl import load_workbook
 
-# --------------------------------------------------------------------------- #
-# Configuration
-# --------------------------------------------------------------------------- #
-APP_TITLE = "Engineers Shift Rota"
-SHEET_NAME = "Rota"
-TZ = ZoneInfo("Asia/Karachi")
-CACHE_SECONDS = 300  # re-download the workbook at most every 5 minutes
-
-# Default workbook link. Override with Streamlit secret / env var ROTA_URL.
-DEFAULT_URL = (
-    "https://muet14-my.sharepoint.com/:x:/g/personal/18ch37_students_muet_edu_pk/"
-    "IQDsdfS4Fv5NQZO4zbzngmEZAaio-uWQcmtlt3o6twpmkGw?e=LLLhkP"
+from rota_core import (
+    APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, OFF, SHIFTS, TZ, WEEKEND_DAYS,
+    balance_flags, balance_score, build_email, build_ics, build_qr_png, build_qr_poster_pdf,
+    build_rota_pdf, download_bytes, names_by_code, parse_rota, send_email, workload_stats,
 )
-LOCAL_FALLBACK = Path(__file__).parent / "data" / "Rota.xlsx"
 
-# code -> (label, colour, text colour on that colour, icon)
-SHIFTS = {
-    "M": ("Morning", "#F2B705", "#1B2430", "🌅"),
-    "E": ("Evening", "#F08A4B", "#1B2430", "🌇"),
-    "N": ("Night", "#2F5597", "#FFFFFF", "🌙"),
-    "G": ("General", "#4FA36A", "#FFFFFF", "🏢"),
-    "R": ("Rest", "#8D99A8", "#FFFFFF", "🛌"),
-    "L": ("On Leave", "#E5636B", "#FFFFFF", "✈️"),
-}
-DUTY = ["M", "E", "N", "G"]
-OFF = ["R", "L"]
-WORD_TO_CODE = {
-    "MORNING": "M", "EVENING": "E", "NIGHT": "N", "GENERAL": "G",
-    "REST": "R", "LEAVE": "L", "ON LEAVE": "L", "OFF": "R",
-}
+CACHE_SECONDS = 300  # re-download the workbook at most every 5 minutes
+LOCAL_FALLBACK = Path(__file__).parent / "data" / "Rota.xlsx"
 
 st.set_page_config(page_title=APP_TITLE, page_icon="🗓️", layout="wide")
 
@@ -102,127 +73,43 @@ table.rota td.gap { background:#FDECEA; color:#B3261E; font-weight:700; }
 .kpi .l { color:#7a8794; font-weight:600; font-size:.82rem; text-transform:uppercase; letter-spacing:.4px; }
 .kpis { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:16px; margin: 8px 0 14px; }
 @media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+.fair { display:flex; align-items:center; gap:22px; background:#fff; border-radius:16px; padding:18px 22px; box-shadow: 0 4px 18px rgba(31,56,100,.08); margin: 8px 0 14px; flex-wrap:wrap; }
+.fair .score { font-size:2.6rem; font-weight:800; line-height:1; }
+.fair .desc { color:#5b6775; font-size:.9rem; max-width:620px; }
+table.rota td.hi { background:#FFF1E0; color:#9A4B00; font-weight:700; }
+table.rota td.lo { background:#E6F0FF; color:#1F4E9A; font-weight:700; }
+.steps { background:#fff; border-radius:16px; padding:14px 20px; box-shadow: 0 4px 18px rgba(31,56,100,.08); font-size:.92rem; }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------- #
-# Data loading
+# Settings / data loading
 # --------------------------------------------------------------------------- #
-def get_url() -> str:
+def secret(name: str, default: str = "") -> str:
+    """Streamlit secret first, then environment variable."""
     try:
-        if "ROTA_URL" in st.secrets:
-            return str(st.secrets["ROTA_URL"])
-    except Exception:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except Exception:  # noqa: BLE001
         pass
-    return os.environ.get("ROTA_URL", DEFAULT_URL)
-
-
-def direct_download_url(url: str) -> str:
-    """Turn a SharePoint / OneDrive share link into a direct-download link."""
-    p = urlparse(url)
-    host = p.netloc.lower()
-    if "sharepoint.com" in host or "onedrive.live.com" in host:
-        q = dict(parse_qsl(p.query, keep_blank_values=True))
-        q["download"] = "1"
-        return urlunparse(p._replace(query=urlencode(q)))
-    return url
-
-
-# Look like a real browser – SharePoint can answer 503 to unknown clients.
-BROWSER_HEADERS = {
-    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
-    "Accept": ("text/html,application/xhtml+xml,application/xml;q=0.9,"
-               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,*/*;q=0.8"),
-    "Accept-Language": "en-US,en;q=0.9",
-}
+    return os.environ.get(name, default)
 
 
 @st.cache_data(ttl=CACHE_SECONDS, show_spinner=False)
 def fetch_remote(url: str) -> tuple[bytes, str]:
-    last_err = None
-    with requests.Session() as sess:  # session keeps cookies across SharePoint redirects
-        sess.headers.update(BROWSER_HEADERS)
-        for attempt in range(3):
-            try:
-                r = sess.get(direct_download_url(url), timeout=30, allow_redirects=True)
-                if r.status_code in (429, 500, 502, 503, 504):
-                    last_err = f"HTTP {r.status_code}"
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                r.raise_for_status()
-                if r.content[:2] != b"PK":  # xlsx files are zip archives
-                    raise ValueError(
-                        "The link did not return an Excel file (it probably needs sign-in). "
-                        "Set the share link to 'Anyone with the link can view'."
-                    )
-                return r.content, datetime.now(TZ).strftime("%d %b %Y, %H:%M")
-            except requests.RequestException as e:
-                last_err = str(e)
-                time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"Could not download the workbook ({last_err}).")
-
-
-def normalise_code(v) -> str | None:
-    if v is None:
-        return None
-    s = str(v).strip().upper()
-    if not s:
-        return None
-    if s in WORD_TO_CODE:
-        return WORD_TO_CODE[s]
-    return s if s in SHIFTS else None
+    return download_bytes(url), datetime.now(TZ).strftime("%d %b %Y, %H:%M")
 
 
 @st.cache_data(show_spinner=False)
-def parse_rota(data: bytes) -> tuple[pd.DataFrame, list[str]]:
-    wb = load_workbook(io.BytesIO(data), data_only=True)
-    name = next((n for n in wb.sheetnames if n.strip().lower() == SHEET_NAME.lower()), None)
-    if name is None:
-        raise ValueError(f"Sheet '{SHEET_NAME}' not found. Sheets: {', '.join(wb.sheetnames)}")
-    ws = wb[name]
+def parse_cached(data: bytes):
+    return parse_rota(data)
 
-    hdr = next((r for r in range(1, 31)
-                if str(ws.cell(r, 1).value or "").strip().lower() == "date"), None)
-    if hdr is None:
-        raise ValueError("Could not find the header row (a cell reading 'Date' in column A).")
 
-    eng_cols: list[tuple[int, str]] = []
-    for c in range(3, ws.max_column + 1):
-        v = ws.cell(hdr, c).value
-        if v is None or not str(v).strip():
-            continue
-        if str(v).strip().lower() == "coverage":
-            break
-        eng_cols.append((c, str(v).strip()))
-    if not eng_cols:
-        raise ValueError("No engineer names found in the header row.")
-
-    start = ws["B3"].value if isinstance(ws["B3"].value, (datetime, date)) else None
-    if isinstance(start, datetime):
-        start = start.date()
-
-    rows = []
-    for i, r in enumerate(range(hdr + 1, ws.max_row + 1)):
-        d = ws.cell(r, 1).value
-        if isinstance(d, datetime):
-            d = d.date()
-        elif not isinstance(d, date):
-            d = start + timedelta(days=i) if start else None  # fallback if no cached dates
-        if d is None:
-            continue
-        for c, eng in eng_cols:
-            code = normalise_code(ws.cell(r, c).value)
-            if code:
-                rows.append((pd.Timestamp(d), eng, code))
-
-    df = pd.DataFrame(rows, columns=["date", "engineer", "code"])
-    engineers = [e for _, e in eng_cols]
-    if df.empty:
-        raise ValueError("The Rota sheet has no shift codes entered yet.")
-    return df, engineers
+@st.cache_data(show_spinner=False)
+def make_pdf(rng_df: pd.DataFrame, engineers: tuple, dates: tuple, subtitle: str, include_matrix: bool) -> bytes:
+    return build_rota_pdf(rng_df, list(engineers), list(dates), subtitle, include_matrix)
 
 
 def load_data():
@@ -233,7 +120,7 @@ def load_data():
         return up.getvalue(), "Uploaded file", datetime.now(TZ).strftime("%d %b %Y, %H:%M"), None
     err = None
     try:
-        data, at = fetch_remote(get_url())
+        data, at = fetch_remote(secret("ROTA_URL", DEFAULT_URL))
         return data, "SharePoint (live)", at, None
     except Exception as e:  # noqa: BLE001
         err = str(e)
@@ -271,7 +158,7 @@ def legend() -> str:
     return f'<div class="legend">{items}</div>'
 
 
-def day_table(df: pd.DataFrame, dates: list[pd.Timestamp], order: dict, today: pd.Timestamp) -> tuple[str, pd.DataFrame]:
+def day_table(df: pd.DataFrame, dates: list, order: dict, today: pd.Timestamp):
     d = df.assign(o=df["engineer"].map(order)).sort_values(["date", "o"])
     by = {k: g["engineer"].tolist() for k, g in d.groupby(["date", "code"])}
     head = "<th>Date</th><th>Day</th>" + "".join(
@@ -292,8 +179,8 @@ def day_table(df: pd.DataFrame, dates: list[pd.Timestamp], order: dict, today: p
                 tds += "<td>—</td>"
         rows.append(f"<tr{cls}>{tds}</tr>")
         export.append(rec)
-    html_tbl = f'<div class="tbl-wrap"><table class="rota"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
-    return html_tbl, pd.DataFrame(export)
+    tbl = f'<div class="tbl-wrap"><table class="rota"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+    return tbl, pd.DataFrame(export)
 
 
 def matrix_table(df: pd.DataFrame, dates, engineers, today) -> str:
@@ -312,6 +199,21 @@ def matrix_table(df: pd.DataFrame, dates, engineers, today) -> str:
                 tds += '<td class="muted">·</td>'
         rows.append(f"<tr{cls}>{tds}</tr>")
     return f'<div class="tbl-wrap"><table class="rota"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+
+
+def fairness_table(stats: pd.DataFrame) -> str:
+    flags = {m: balance_flags(stats[m]) for m in ("Duty days", "Night", "Weekend duty")}
+    cols = ["Duty days", "Morning", "Evening", "Night", "General", "Weekend duty", "Longest streak", "Rest", "On leave"]
+    head = "<th style='text-align:left'>Engineer</th>" + "".join(f"<th>{c}</th>" for c in cols)
+    rows = ""
+    for i, r in stats.reset_index(drop=True).iterrows():
+        tds = f'<td class="d" style="text-align:left">{esc(r["Engineer"])}</td>'
+        for c in cols:
+            f = flags.get(c, ["ok"] * len(stats))[i]
+            cls = {"high": ' class="hi"', "low": ' class="lo"'}.get(f, "")
+            tds += f"<td{cls}>{int(r[c])}</td>"
+        rows += f"<tr>{tds}</tr>"
+    return f'<div class="tbl-wrap"><table class="rota"><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
 
 
 # --------------------------------------------------------------------------- #
@@ -334,7 +236,7 @@ if data is None:
     st.stop()
 
 try:
-    df, engineers = parse_rota(data)
+    df, engineers = parse_cached(data)
 except Exception as e:  # noqa: BLE001
     st.error(f"Could not read the Rota sheet: {e}")
     st.stop()
@@ -345,14 +247,14 @@ today = pd.Timestamp(now.date())
 all_dates = sorted(df["date"].unique())
 dmin, dmax = pd.Timestamp(all_dates[0]).date(), pd.Timestamp(all_dates[-1]).date()
 
-hero_day = now.strftime("%A, %d %B %Y")
 st.markdown(
     f'<div class="hero"><div><h1>{APP_TITLE}</h1><div class="sub">Plant operations · who is on duty, when</div></div>'
-    f'<div class="pill">📅 {hero_day}</div></div>', unsafe_allow_html=True)
+    f'<div class="pill">📅 {now:%A, %d %B %Y}</div></div>', unsafe_allow_html=True)
 if source.startswith("Sample"):
     st.warning("Showing **sample data** – the live SharePoint link could not be read. See the sidebar for details.")
 
-tab_today, tab_range, tab_matrix = st.tabs(["📍 Today / Day view", "📆 Date range", "👥 Roster & workload"])
+tab_today, tab_range, tab_matrix, tab_fair, tab_share = st.tabs(
+    ["📍 Today / Day view", "📆 Date range", "👥 Roster & workload", "⚖️ Fairness", "📤 Export & share"])
 
 # ---- Today / single day ----------------------------------------------------
 with tab_today:
@@ -361,8 +263,8 @@ with tab_today:
     with c1:
         pick = st.date_input("Showing day", value=default_day, min_value=dmin, max_value=dmax, format="DD/MM/YYYY")
     pick_ts = pd.Timestamp(pick)
-    day = df[df["date"] == pick_ts].assign(o=lambda x: x["engineer"].map(order)).sort_values("o")
-    names = {c: day.loc[day["code"] == c, "engineer"].tolist() for c in SHIFTS}
+    names = names_by_code(df, pick_ts, order)
+    day_has_data = any(names[c] for c in SHIFTS)
     on_duty = sum(len(names[c]) for c in DUTY)
     with c2:
         label = "Today" if pick == now.date() else pick_ts.strftime("%A, %d %B %Y")
@@ -370,7 +272,7 @@ with tab_today:
                     unsafe_allow_html=True)
     if now.date() < dmin or now.date() > dmax:
         st.info(f"Today ({now:%d %b %Y}) is outside the dates in the rota sheet ({dmin:%d %b %Y} – {dmax:%d %b %Y}).")
-    if day.empty:
+    if not day_has_data:
         st.info("No rota entered for this day.")
     else:
         st.markdown('<div class="grid4">' + "".join(card(c, names[c]) for c in DUTY) + "</div>", unsafe_allow_html=True)
@@ -399,8 +301,7 @@ with tab_range:
     if not dates:
         st.info("No rota entries in the selected range.")
     else:
-        gaps = sum(1 for d in dates if any(
-            rng[(rng["date"] == d) & (rng["code"] == c)].empty for c in ("M", "E", "N")))
+        gaps = sum(1 for d in dates if any(rng[(rng["date"] == d) & (rng["code"] == c)].empty for c in ("M", "E", "N")))
         leave_days = int((rng["code"] == "L").sum())
         st.markdown(
             '<div class="kpis">'
@@ -412,8 +313,21 @@ with tab_range:
         st.markdown(legend(), unsafe_allow_html=True)
         tbl, export = day_table(rng, dates, order, today)
         st.markdown(tbl, unsafe_allow_html=True)
-        st.download_button("⬇️ Download this range (CSV)", export.to_csv(index=False).encode(),
-                           file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.csv", mime="text/csv")
+
+        st.markdown('<div class="section">Download</div>', unsafe_allow_html=True)
+        inc_matrix = st.checkbox("Include roster matrix page in the PDF", value=True)
+        subtitle = f"{a:%d %b %Y} - {b:%d %b %Y}"
+        bc1, bc2, _ = st.columns([1, 1, 2])
+        with bc1:
+            try:
+                pdf = make_pdf(rng, tuple(engineers), tuple(dates), subtitle, inc_matrix)
+                st.download_button("🖨️ Printable PDF", pdf, file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.pdf",
+                                   mime="application/pdf")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Could not create the PDF: {e}")
+        with bc2:
+            st.download_button("⬇️ CSV", export.to_csv(index=False).encode(),
+                               file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.csv", mime="text/csv")
 
 # ---- Roster & workload -----------------------------------------------------
 with tab_matrix:
@@ -441,9 +355,153 @@ with tab_matrix:
                              tooltip=["engineer", "Shift", "Days"])
                      .properties(width="container", height=max(180, 44 * len(engs))))
             st.altair_chart(chart)
-            summary = cnt.pivot_table(index="engineer", columns="Shift", values="Days", fill_value=0)
-            summary = summary.reindex(engs).reindex(columns=[v[0] for v in SHIFTS.values()], fill_value=0).fillna(0).astype(int)
-            summary["Total"] = summary.sum(axis=1)
-            st.dataframe(summary)
+
+# ---- Fairness --------------------------------------------------------------
+with tab_fair:
+    st.markdown('<div class="section" style="margin-top:0">Workload fairness</div>', unsafe_allow_html=True)
+    fsel = st.date_input("Period to analyse", value=(dmin, dmax), min_value=dmin, max_value=dmax,
+                         format="DD/MM/YYYY", key="fair_range")
+    if isinstance(fsel, (tuple, list)):
+        fa, fb = (fsel[0], fsel[1]) if len(fsel) == 2 else (fsel[0], fsel[0])
+    else:
+        fa = fb = fsel
+    stats = workload_stats(df, engineers, fa, fb)
+    if stats.empty:
+        st.info("No rota entries in this period.")
+    else:
+        score = balance_score(stats)
+        if score is None:
+            st.info("At least two engineers with entries are needed to compare workloads.")
+        else:
+            tone, word = (("#2E8B57", "Well balanced") if score >= 85 else
+                          ("#D98E04", "Fairly balanced") if score >= 70 else ("#C0392B", "Uneven"))
+            st.markdown(
+                f'<div class="fair"><div><div class="score" style="color:{tone}">{score:.0f}<span style="font-size:1rem"> / 100</span></div>'
+                f'<div style="font-weight:700;color:{tone}">{word}</div></div>'
+                '<div class="desc"><b>Balance score</b> compares how evenly duty days (40%), night shifts (40%) and '
+                'weekend duty (20%) are spread across engineers: 100 means identical loads. It is a simple guide, not a rule. '
+                'Leave days are not counted as duty.</div></div>', unsafe_allow_html=True)
+        st.markdown('<div class="legend"><span><span class="b" style="background:#FFF1E0;border:1px solid #9A4B00"></span>'
+                    'Well above team average</span><span><span class="b" style="background:#E6F0FF;border:1px solid #1F4E9A"></span>'
+                    'Well below team average</span><span class="muted">(flagged when more than 20% and at least 1 day from the average; '
+                    'weekend = Saturday and Sunday)</span></div>', unsafe_allow_html=True)
+        st.markdown(fairness_table(stats), unsafe_allow_html=True)
+
+        metric = st.selectbox("Chart", ["Duty days", "Night", "Weekend duty", "Longest streak"], index=1)
+        cdf = stats[["Engineer", metric]].copy()
+        flags = balance_flags(stats[metric]) if metric != "Longest streak" else ["ok"] * len(stats)
+        cdf["Load"] = [{"high": "Above average", "low": "Below average", "ok": "Around average"}[f] for f in flags]
+        mean = float(stats[metric].mean())
+        base = alt.Chart(cdf).encode(
+            x=alt.X("Engineer:N", sort=list(stats["Engineer"]), title=None, axis=alt.Axis(labelAngle=0)),
+            y=alt.Y(f"{metric}:Q", title=metric))
+        bars = base.mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
+            color=alt.Color("Load:N", legend=alt.Legend(orient="bottom", title=None),
+                            scale=alt.Scale(domain=["Above average", "Around average", "Below average"],
+                                            range=["#F08A4B", "#4FA36A", "#2F5597"])),
+            tooltip=["Engineer", metric, "Load"])
+        rule = alt.Chart(pd.DataFrame({"m": [mean]})).mark_rule(strokeDash=[6, 4], color="#1B2430").encode(y="m:Q")
+        st.altair_chart((bars + rule).properties(width="container", height=300))
+        st.caption(f"Dashed line = team average ({mean:.1f}).")
+
+# ---- Export & share --------------------------------------------------------
+with tab_share:
+    # ---------- Calendar
+    st.markdown('<div class="section" style="margin-top:0">📅 Calendar export (.ics)</div>', unsafe_allow_html=True)
+    st.caption("Add your shifts to Google / Apple / Outlook calendar on your phone or computer.")
+    cc1, cc2 = st.columns(2)
+    with cc1:
+        who = st.selectbox("Engineer", ["All engineers"] + engineers)
+    with cc2:
+        cs = st.date_input("Dates", value=(min(max(now.date(), dmin), dmax), dmax), min_value=dmin, max_value=dmax,
+                           format="DD/MM/YYYY", key="ics_range")
+    if isinstance(cs, (tuple, list)):
+        ca, cb = (cs[0], cs[1]) if len(cs) == 2 else (cs[0], cs[0])
+    else:
+        ca = cb = cs
+    oc1, oc2 = st.columns(2)
+    with oc1:
+        inc_off = st.checkbox("Also add Rest and Leave as all-day entries", value=False)
+    with oc2:
+        remind = st.selectbox("Reminder before shift", [0, 15, 30, 60, 120], index=3,
+                              format_func=lambda m: "None" if m == 0 else f"{m} minutes")
+    times: dict = {}
+    with st.expander("Shift times (assumed – edit to match your plant)"):
+        st.caption("Defaults are typical hours, not taken from your rota file. Night shift ending earlier than it starts runs into the next day.")
+        for code in DUTY:
+            t0, t1 = DEFAULT_SHIFT_TIMES[code]
+            x1, x2 = st.columns(2)
+            h0, m0 = map(int, t0.split(":")); h1, m1 = map(int, t1.split(":"))
+            s0 = x1.time_input(f"{SHIFTS[code][0]} start", value=dtime(h0, m0), step=900, key=f"t0_{code}")
+            s1 = x2.time_input(f"{SHIFTS[code][0]} end", value=dtime(h1, m1), step=900, key=f"t1_{code}")
+            times[code] = (s0.strftime("%H:%M"), s1.strftime("%H:%M"))
+    ics_engs = engineers if who == "All engineers" else [who]
+    ics = build_ics(df, ics_engs, ca, cb, times, include_off=inc_off, reminder_min=remind)
+    n_events = ics.decode().count("BEGIN:VEVENT")
+    fname = ("team" if who == "All engineers" else who.replace(" ", "_").lower()) + f"_shifts_{ca:%Y%m%d}_{cb:%Y%m%d}.ics"
+    st.download_button(f"📥 Download calendar file ({n_events} events)", ics, file_name=fname, mime="text/calendar",
+                       disabled=n_events == 0)
+    st.caption("Open the downloaded file and choose “Add to calendar”. If the rota changes later, delete the old shifts "
+               "before importing again – some calendar apps create duplicates.")
+
+    # ---------- E-mail
+    st.markdown('<div class="section">✉️ Daily rota e-mail</div>', unsafe_allow_html=True)
+    ec1, ec2 = st.columns([1, 2])
+    with ec1:
+        mail_day = st.date_input("Rota day", value=min(max(now.date(), dmin), dmax), min_value=dmin, max_value=dmax,
+                                 format="DD/MM/YYYY", key="mail_day")
+    with ec2:
+        recips = st.text_input("Send to (comma-separated e-mail addresses)", value=secret("MAIL_TO"))
+    app_url = secret("APP_URL")
+    subject, mtext, mhtml = build_email(df, engineers, pd.Timestamp(mail_day), app_url or None)
+    with st.expander("Preview e-mail", expanded=False):
+        st.caption(f"Subject: {subject}")
+        st.markdown(mhtml, unsafe_allow_html=True)
+    smtp = {"host": secret("SMTP_HOST"), "port": secret("SMTP_PORT", "587"), "user": secret("SMTP_USER"),
+            "password": secret("SMTP_PASSWORD"), "sender": secret("MAIL_FROM")}
+    if smtp["host"] and smtp["user"] and smtp["password"]:
+        pin_needed = secret("ADMIN_PIN")
+        pin_ok = True
+        if pin_needed:
+            pin_ok = st.text_input("Admin PIN", type="password") == pin_needed
+        if st.button("📨 Send this e-mail now", disabled=not pin_ok):
+            to = [x.strip() for x in recips.split(",") if x.strip()]
+            if not to:
+                st.error("Enter at least one recipient.")
+            else:
+                try:
+                    send_email(smtp, to, subject, mtext, mhtml)
+                    st.success(f"Sent to {len(to)} recipient(s).")
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"Could not send: {e}")
+    else:
+        st.info("To send e-mails, add SMTP settings in the app's Secrets (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, "
+                "MAIL_FROM, MAIL_TO). Optional: ADMIN_PIN to protect the send button.")
+    st.markdown('<div class="steps"><b>Automatic every morning:</b> the repo includes a GitHub Action '
+                '(<code>.github/workflows/daily_rota_email.yml</code>) that e-mails today’s rota at 07:00 Pakistan time. '
+                'Add the same settings as repository secrets (see README) and it runs by itself, even when this app is asleep.</div>',
+                unsafe_allow_html=True)
+
+    # ---------- QR + phone shortcut
+    st.markdown('<div class="section">📱 QR code & phone shortcut</div>', unsafe_allow_html=True)
+    url = st.text_input("Your app's web address", value=secret("APP_URL"),
+                        placeholder="https://yourname-rota-dashboard.streamlit.app")
+    q1, q2 = st.columns([1, 2])
+    if url.strip().lower().startswith(("http://", "https://")):
+        with q1:
+            png = build_qr_png(url.strip())
+            st.image(png, width=220)
+        with q2:
+            st.download_button("⬇️ QR code (PNG)", png, file_name="rota_qr.png", mime="image/png")
+            st.download_button("🖨️ Printable poster for the control room (PDF)", build_qr_poster_pdf(url.strip()),
+                               file_name="rota_qr_poster.pdf", mime="application/pdf")
+    else:
+        q2.info("Paste your app's address above to create a QR code and poster.")
+    st.markdown(
+        '<div class="steps"><b>Add to phone home screen (one-tap shortcut)</b><br>'
+        '<b>iPhone (Safari):</b> open the app → tap the Share button → <i>Add to Home Screen</i> → Add.<br>'
+        '<b>Android (Chrome):</b> open the app → tap ⋮ menu → <i>Add to Home screen</i> (or <i>Install app</i>) → Add.<br>'
+        '<span class="muted">This creates an icon that opens the dashboard like an app. It is a shortcut to the website, '
+        'so it needs an internet connection.</span></div>', unsafe_allow_html=True)
 
 st.caption("Data is read from the “Rota” sheet and refreshes every 5 minutes (or press Refresh).")
