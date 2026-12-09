@@ -6,6 +6,14 @@ Lightweight, fast-loading Streamlit web dashboard for plant shift operations.
 - **Fast Single-Page Home:** Displays Today's Shift Cards and the 7-Day Overview immediately without heavy chart/PDF libraries slowing down page loads.
 - **Light & Dark Mode Adaptive:** Automatically adapts card backgrounds, tables, and borders to Streamlit's Light and Dark themes.
 - **Bottom Navigation Tabs:** Date Range & CSV export, Full Roster Matrix, and `.ics` Calendar export sit cleanly below the home screen.
+- **More Tools (also below the home screen, so the home page stays fast):**
+  - **My Shifts:** pick your name, see your next shift with a countdown, your shifts for any date range, and a tip to use the `.ics` reminder.
+  - **Shift Swaps:** request a swap for one day; an admin approves / rejects it, and an approved swap updates the rota everywhere.
+  - **Edit Rota (admin only):** change one cell in the app. It is saved as an override — export the updated Excel to make it permanent in SharePoint.
+  - **Auto-Generate:** builds a fair rotating rota (M → E → N → G → Rest → Rest, different offset per engineer) for 7 / 14 / 28 / 56 days. Download as Excel / CSV, or preview it in the dashboard.
+  - **Weekly PDF:** one-page **A4 landscape** weekly rota for the notice board, with the Agritech logo at the top, a proper table with grid lines, shift timings in the header, and one engineer name per line in each cell. Built with reportlab, imported only when you click Download — the home page never loads it. A printable HTML version is also available.
+  - **Coverage:** checks any date range for uncovered Morning / Evening / Night shifts and for 3+ nights in a row. The home page also shows a small alert if any of the next 7 days has a gap.
+- **Staying lightweight:** the only new dependency is reportlab, used for the weekly PDF only and imported lazily — it is not loaded on the home page. All the new tools live below the home screen — Today's Shift Cards and the 7-Day Overview still load first, exactly as before.
 - **Hidden Admin Panel (`·` button in bottom-right or `?admin=1`):**
   - **Workload Fairness:** Balance score and shift distribution metrics.
   - **Instant Gmail Dispatch:** Enter your Gmail credentials (or store in `.streamlit/secrets.toml`), select an engineer or enter an email, and send schedules in one click.
@@ -27,7 +35,7 @@ Team rota emails go to all six engineers by default; individual schedules use th
 
 ## Keep the app awake
 
-Streamlit Community Cloud sleeps an app after a period with no visitors. The workflow `.github/workflows/keep_streamlit_awake.yml` pings the live app every 20 minutes so it stays warm.
+Streamlit Community Cloud sleeps an app after a period with no visitors. The workflow `.github/workflows/keep_streamlit_awake.yml` pings the live app every 6 hours (4 times a day) so it stays warm.
 
 One-time setup in GitHub:
 

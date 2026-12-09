@@ -25,6 +25,15 @@ from rota_core import (
     build_weekly_email,
     download_bytes, names_by_code, parse_rota, send_email, workload_stats,
 )
+# Lightweight extras (rota_features.py): swaps, edits, coverage, auto-generate,
+# weekly PDF. Pure pandas + stdlib — imported here, but the PDF is only built
+# when the user clicks Download, so the home page stays fast.
+from rota_features import (
+    apply_overrides, approve_swap, build_weekly_pdf, build_weekly_print_html,
+    coverage_alerts, create_swap, generate_rota, load_overrides, load_swaps,
+    next_shift, reject_swap, rota_to_excel_bytes, save_overrides, save_swaps,
+    set_override,
+)
 
 CACHE_SECONDS = 300
 LOCAL_FALLBACK = Path(__file__).parent / "data" / "Rota.xlsx"
@@ -445,6 +454,16 @@ except Exception as e:
     st.error(f"Could not read the Rota sheet: {e}")
     st.stop()
 
+# Lightweight overrides: in-app edits + approved swaps, stored as small JSON
+# files and applied on top of the Excel rota. Export an updated Excel from
+# the Edit tab to make them permanent in SharePoint.
+_overrides = load_overrides()
+_swaps = load_swaps()
+if _overrides:
+    df = apply_overrides(df, _overrides)
+if st.session_state.get("generated_df") is not None:
+    df, engineers = st.session_state["generated_df"], engineers
+
 order = {e: i for i, e in enumerate(engineers)}
 now = datetime.now(TZ)
 today = pd.Timestamp(now.date())
@@ -490,11 +509,18 @@ if nxt:
     tbl, _ = day_table(df, nxt, order, today)
     st.markdown(tbl, unsafe_allow_html=True)
 
+# Coverage alerts for the next 7 days — cheap check, shown only if there is a gap
+_week_alerts = coverage_alerts(df, pick_ts, pick_ts + pd.Timedelta(days=6))
+if _week_alerts:
+    st.warning("⚠️ Coverage alert — " + " · ".join(a["text"] for a in _week_alerts[:3]))
+else:
+    st.success("✓ All Morning / Evening / Night shifts covered for the next 7 days.")
+
 # =========================================================================== #
 # 2. BOTTOM TABS (Secondary views shifted cleanly below the main home screen)
 # =========================================================================== #
 st.markdown("---")
-bottom_tab_labels = ["📆 Date Range & CSV", "👥 Full Roster Matrix", "📅 Calendar Export (.ics)"]
+bottom_tab_labels = ["📆 Date Range & CSV", "👥 Full Roster Matrix", "📅 Calendar Export (.ics)", "🛠️ More Tools"]
 if st.session_state["is_admin"]:
     bottom_tab_labels.append("🔐 Admin: Fairness & Auto-Email")
 
@@ -601,9 +627,164 @@ with bottom_tabs[2]:
         disabled=n_events == 0,
     )
 
-# ---- Bottom Tab 4 (ADMIN ONLY): Workload Fairness & Instant Gmail Sender ---
+# ---- Bottom Tab 4: More Tools (My Shifts, Swaps, Edit, Auto-Generate, PDF, Coverage) ----
+with bottom_tabs[3]:
+    tool_subs = st.tabs(["👤 My Shifts", "🔁 Shift Swaps", "✏️ Edit Rota", "🤖 Auto-Generate", "📄 Weekly PDF", "⚠️ Coverage"])
+
+    # --- My Shifts: personal view + countdown + reminders ---
+    with tool_subs[0]:
+        me = st.selectbox("Select your name", engineers, key="my_eng")
+        ns = next_shift(df, me, datetime.now(TZ).replace(tzinfo=None))
+        if ns:
+            nd, ncode, hrs = ns
+            label, _, _, _ = SHIFTS[ncode]
+            if hrs >= 0:
+                st.info(f"⏰ Next shift: **{label}** on **{nd:%A, %d %B %Y}** — in **{hrs:.0f} hours**.")
+            else:
+                st.info(f"⏰ On duty now / today: **{label}** on **{nd:%A, %d %B %Y}**.")
+        else:
+            st.info("No upcoming duty shift found for this engineer.")
+        my_df = df[(df["engineer"] == me)].sort_values("date")
+        my_range = st.date_input("Show my shifts", value=(min(max(now.date(), dmin), dmax), min(max(now.date(), dmin) + timedelta(days=13), dmax)), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="my_range")
+        if isinstance(my_range, (tuple, list)):
+            ma, mb = (my_range[0], my_range[1]) if len(my_range) == 2 else (my_range[0], my_range[0])
+        else:
+            ma = mb = my_range
+        my_show = my_df[(my_df["date"] >= pd.Timestamp(ma)) & (my_df["date"] <= pd.Timestamp(mb))]
+        if not my_show.empty:
+            st.markdown(day_table(df[df["engineer"] == me], [pd.Timestamp(d) for d in my_show["date"].unique()], order, today)[0], unsafe_allow_html=True)
+            st.caption("Tip: use the Calendar Export tab to download your shifts as .ics — set a reminder there (e.g. 60 minutes before) so your phone reminds you.")
+        else:
+            st.info("No shifts in the selected range.")
+
+    # --- Shift Swaps ---
+    with tool_subs[1]:
+        st.caption("Request a swap for one day. An admin approves it in the Admin tab — approved swaps update the rota everywhere (dashboard, emails, .ics).")
+        s_col1, s_col2, s_col3 = st.columns(3)
+        with s_col1:
+            swap_from = st.selectbox("You are", engineers, key="swap_from")
+        with s_col2:
+            swap_to = st.selectbox("Swap with", [e for e in engineers if e != swap_from], key="swap_to")
+        with s_col3:
+            swap_day = st.date_input("Swap date", value=min(max(now.date(), dmin), dmax), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="swap_day")
+        if st.button("🔁 Request swap", key="swap_req_btn"):
+            _sw = load_swaps()
+            _sw.append(create_swap(_sw, swap_day, swap_from, swap_to))
+            save_swaps(_sw)
+            st.success(f"Swap requested: {swap_from} ↔ {swap_to} on {swap_day:%d %b %Y}. Waiting for admin approval.")
+            st.rerun()
+        st.markdown("**Requests**")
+        _all_swaps = load_swaps()
+        if not _all_swaps:
+            st.caption("No swap requests yet.")
+        for s in reversed(_all_swaps):
+            c1, c2, c3 = st.columns([3, 1, 2])
+            with c1:
+                st.write(f"{s['date']} — {s['from_engineer']} ↔ {s['to_engineer']} · **{s['status']}**")
+            with c2:
+                if s["status"] == "pending" and st.session_state["is_admin"]:
+                    if st.button("Approve", key=f"swap_ok_{s['id']}"):
+                        _ov = load_overrides()
+                        _ov, _sw2, _msg = approve_swap(df, load_swaps(), _ov, s["id"])
+                        save_overrides(_ov); save_swaps(_sw2)
+                        st.success(_msg); st.rerun()
+            with c3:
+                if s["status"] == "pending" and st.session_state["is_admin"]:
+                    if st.button("Reject", key=f"swap_no_{s['id']}"):
+                        save_swaps(reject_swap(load_swaps(), s["id"]))
+                        st.rerun()
+        if not st.session_state["is_admin"]:
+            st.caption("Admin approval: unlock Admin (· button below) to approve / reject.")
+
+    # --- Edit Rota (admin only) ---
+    with tool_subs[2]:
+        if not st.session_state["is_admin"]:
+            st.info("🔐 In-app editing is admin-only. Unlock Admin with the · button at the bottom-right first.")
+        else:
+            st.caption("Change one cell. It is saved as an override on top of the Excel rota — export the updated Excel below to make it permanent in SharePoint.")
+            e_col1, e_col2, e_col3, e_col4 = st.columns(4)
+            with e_col1:
+                edit_day = st.date_input("Date", value=min(max(now.date(), dmin), dmax), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="edit_day")
+            with e_col2:
+                edit_eng = st.selectbox("Engineer", engineers, key="edit_eng")
+            with e_col3:
+                cur = df[(df["date"] == pd.Timestamp(edit_day)) & (df["engineer"] == edit_eng)]
+                cur_code = cur.iloc[0]["code"] if not cur.empty else "M"
+                edit_code = st.selectbox("New shift", list(SHIFTS.keys()), index=list(SHIFTS.keys()).index(cur_code), format_func=lambda c: SHIFTS[c][0], key="edit_code")
+            with e_col4:
+                st.write("")
+                if st.button("💾 Save change", key="edit_save_btn"):
+                    _ov = set_override(df, load_overrides(), edit_day, edit_eng, edit_code)
+                    save_overrides(_ov)
+                    st.success(f"Saved: {edit_eng} on {edit_day:%d %b %Y} → {SHIFTS[edit_code][0]}.")
+                    st.rerun()
+            _ov_list = load_overrides()
+            if _ov_list:
+                st.markdown("**Saved edits / approved swaps**")
+                for o in _ov_list:
+                    st.write(f"{o['date']} — {o['engineer']}: {SHIFTS[o['code']][0]}")
+                if st.button("↩️ Clear all edits", key="edit_clear_btn"):
+                    save_overrides([])
+                    st.rerun()
+            st.download_button("⬇️ Export updated Excel (rota with edits)", rota_to_excel_bytes(df, engineers), file_name="Rota_updated.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    # --- Auto-Generate ---
+    with tool_subs[3]:
+        st.caption("Builds a fair rotating rota — each engineer steps M → E → N → G → Rest → Rest, starting at a different offset, so every day is covered and nights are shared evenly. Download it as Excel and upload it to SharePoint as the new source, or preview it here.")
+        g_col1, g_col2 = st.columns(2)
+        with g_col1:
+            gen_start = st.date_input("Start date", value=min(max(now.date() + timedelta(days=1), dmin), dmax) if dmax > now.date() else dmin, min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="gen_start")
+        with g_col2:
+            gen_days = st.selectbox("How many days?", [7, 14, 28, 56], index=2, key="gen_days")
+        gen_df = generate_rota(engineers, pd.Timestamp(gen_start), days=int(gen_days))
+        st.markdown(day_table(gen_df, [pd.Timestamp(d) for d in sorted(gen_df["date"].unique())[:7]], order, today)[0], unsafe_allow_html=True)
+        st.caption("Showing the first 7 days above — the download has the full period.")
+        g1, g2, g3 = st.columns(3)
+        with g1:
+            st.download_button("⬇️ Download Excel", rota_to_excel_bytes(gen_df, engineers), file_name=f"Rota_generated_{gen_start:%Y%m%d}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="gen_xlsx")
+        with g2:
+            _exp = gen_df.copy(); _exp["date"] = _exp["date"].dt.date
+            st.download_button("⬇️ Download CSV", _exp.to_csv(index=False).encode(), file_name=f"Rota_generated_{gen_start:%Y%m%d}.csv", mime="text/csv", key="gen_csv")
+        with g3:
+            if st.button("👀 Preview in dashboard", key="gen_preview_btn"):
+                st.session_state["generated_df"] = gen_df
+                st.rerun()
+        if st.session_state.get("generated_df") is not None:
+            if st.button("✕ Clear preview — back to Excel rota", key="gen_clear_btn"):
+                st.session_state["generated_df"] = None
+                st.rerun()
+
+    # --- Weekly PDF ---
+    with tool_subs[4]:
+        st.caption("One-page weekly rota for the notice board. Built only when you click Download — no heavy library is loaded on the home page.")
+        pdf_monday = st.date_input("Week starting (Monday)", value=min(max(now.date() - timedelta(days=now.weekday()), dmin), dmax), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="pdf_monday")
+        pdf_mon = pd.Timestamp(pdf_monday) - pd.Timedelta(days=pd.Timestamp(pdf_monday).weekday())
+        st.caption(f"Week: **Monday, {pdf_mon:%d %b %Y}** to **Sunday, {pdf_mon + timedelta(days=6):%d %b %Y}**")
+        try:
+            pdf_bytes = build_weekly_pdf(df, engineers, pdf_mon)
+            st.download_button("📄 Download Weekly PDF", pdf_bytes, file_name=f"Weekly_Rota_{pdf_mon:%Y%m%d}.pdf", mime="application/pdf")
+        except Exception as e:
+            st.error(f"PDF could not be built: {e}")
+        st.download_button("🖨️ Download printable HTML (Print → Save as PDF)", build_weekly_print_html(df, engineers, pdf_mon).encode(), file_name=f"Weekly_Rota_{pdf_mon:%Y%m%d}.html", mime="text/html")
+
+    # --- Coverage ---
+    with tool_subs[5]:
+        cov_range = st.date_input("Check coverage", value=(min(max(now.date(), dmin), dmax), min(max(now.date() + timedelta(days=6), dmin), dmax)), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="cov_range")
+        if isinstance(cov_range, (tuple, list)):
+            ca, cb = (cov_range[0], cov_range[1]) if len(cov_range) == 2 else (cov_range[0], cov_range[0])
+        else:
+            ca = cb = cov_range
+        cov = coverage_alerts(df, pd.Timestamp(ca), pd.Timestamp(cb))
+        if not cov:
+            st.success("✓ No coverage problems in this range — every Morning / Evening / Night shift is assigned, and no one has 3+ nights in a row.")
+        else:
+            for a in cov:
+                st.warning(f"⚠️ {a['text']}")
+
+
+# ---- Bottom Tab 5 (ADMIN ONLY): Workload Fairness & Instant Gmail Sender ---
 if st.session_state["is_admin"]:
-    with bottom_tabs[3]:
+    with bottom_tabs[4]:
         admin_sub1, admin_sub2 = st.tabs(["⚖️ Workload Fairness", "✉️ Instant Gmail Dispatch"])
 
         # --- Subtab A: Workload Fairness
