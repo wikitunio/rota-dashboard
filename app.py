@@ -1,98 +1,285 @@
 """
-Engineers Shift Rota Dashboard  (Streamlit)
+Engineers Shift Rota Dashboard (Lightweight & Dark-Mode Compatible)
 
-Tabs
-  Today / Day view   who is on duty (Morning / Evening / Night / General, Rest, On Leave)
-  Date range         table for any range + CSV and printable PDF
-  Roster & workload  colour matrix and workload chart
-  Fairness           duty / night / weekend balance between engineers
-  Export & share     calendar (.ics) export, daily e-mail, QR code + phone shortcut
-
-Core logic lives in rota_core.py (shared with send_daily_rota.py).
+Layout:
+- Clean single-page Home view showing Today's Shift Cards + 7-Day Glance
+- Secondary views (Date Range, Full Matrix, Calendar Export, Admin Panel) neatly tucked at the bottom
+- Hidden Admin Login (accessible via subtle bottom trigger or ?admin=1) unlocking:
+    1) Workload Fairness analytics
+    2) One-click Gmail auto-dispatch by selecting/entering an engineer's name or email
+- Author attribution footer: Created by "Waqar Ahmed Tunio (ahmed.waqar@agritech.com.pk)"
 """
 from __future__ import annotations
 
 import html
 import os
-from datetime import date, datetime, time as dtime, timedelta
+from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
 
-import altair as alt
 import pandas as pd
 import streamlit as st
 
 from rota_core import (
-    APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, OFF, SHIFTS, TZ, WEEKEND_DAYS,
-    balance_flags, balance_score, build_email, build_ics, build_qr_png, build_qr_poster_pdf,
-    build_rota_pdf, download_bytes, names_by_code, parse_rota, send_email, workload_stats,
+    APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, OFF, SHIFTS, TZ,
+    balance_flags, balance_score, build_email, build_ics, build_personal_email,
+    download_bytes, names_by_code, parse_rota, send_email, workload_stats,
 )
 
-CACHE_SECONDS = 300  # re-download the workbook at most every 5 minutes
+CACHE_SECONDS = 300
 LOCAL_FALLBACK = Path(__file__).parent / "data" / "Rota.xlsx"
 
-st.set_page_config(page_title=APP_TITLE, page_icon="🗓️", layout="wide")
+st.set_page_config(
+    page_title=APP_TITLE,
+    page_icon="🗓️",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
 
+# --------------------------------------------------------------------------- #
+# Dark & Light Theme Adaptive CSS (Uses Streamlit native CSS variables)
+# --------------------------------------------------------------------------- #
 CSS = """
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-html, body, [class*="css"], .stMarkdown, .stTabs, button { font-family: 'Inter', sans-serif !important; }
-.block-container { padding-top: 1.4rem; padding-bottom: 3rem; max-width: 1280px; }
+.block-container {
+    padding-top: 1.2rem;
+    padding-bottom: 2.5rem;
+    max-width: 1220px;
+}
 #MainMenu, footer { visibility: hidden; }
-.hero { background: linear-gradient(120deg,#12284c 0%,#1F3864 45%,#1b7f8c 100%); color:#fff; padding: 26px 30px; border-radius: 18px; box-shadow: 0 10px 30px rgba(18,40,76,.25); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:16px; margin-bottom: 18px; }
-.hero h1 { margin:0; font-size: 1.7rem; font-weight:800; letter-spacing:-.3px; color:#fff; padding:0; }
-.hero .sub { opacity:.85; font-size:.95rem; margin-top:4px; }
-.pill { background: rgba(255,255,255,.16); border:1px solid rgba(255,255,255,.3); padding:8px 16px; border-radius: 999px; font-weight:600; font-size:.9rem; white-space:nowrap; }
-.grid4 { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:16px; margin: 6px 0 16px 0; }
-.grid2 { display:grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap:16px; margin: 0 0 8px 0; }
-@media (max-width: 900px) { .grid4 { grid-template-columns: repeat(2, minmax(0,1fr)); } }
+
+/* Adaptive surfaces using Streamlit theme variables */
+.hero {
+    background: linear-gradient(125deg, #0f2342 0%, #1F3864 55%, #176b78 100%);
+    color: #ffffff;
+    padding: 20px 26px;
+    border-radius: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+    border: 1px solid rgba(255,255,255,0.12);
+}
+.hero h1 {
+    margin: 0;
+    font-size: 1.55rem;
+    font-weight: 700;
+    color: #ffffff;
+    padding: 0;
+}
+.hero .sub {
+    opacity: 0.85;
+    font-size: 0.9rem;
+    margin-top: 3px;
+    color: #e2e8f0;
+}
+.pill {
+    background: rgba(255,255,255,0.15);
+    border: 1px solid rgba(255,255,255,0.28);
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-weight: 600;
+    font-size: 0.86rem;
+    color: #ffffff;
+}
+
+.grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 8px 0 14px 0; }
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 0 0 10px 0; }
+@media (max-width: 900px) { .grid4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 560px) { .grid4, .grid2 { grid-template-columns: 1fr; } }
-.card { background:#fff; border-radius:16px; padding:18px 18px 16px; box-shadow: 0 4px 18px rgba(31,56,100,.08); border-top: 6px solid var(--accent); min-height: 150px; }
-.card-head { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
-.card .ic { font-size:1.4rem; }
-.card .ttl { font-weight:700; font-size:1.05rem; color:#1B2430; flex:1; }
-.card .cnt { background: var(--accent); color: var(--fg); font-weight:700; border-radius:999px; min-width:28px; height:28px; display:inline-flex; align-items:center; justify-content:center; font-size:.85rem; padding:0 8px; }
-.chips { display:flex; flex-direction:column; gap:8px; }
-.chip { display:flex; align-items:center; gap:10px; background:#F4F6FA; border-radius:12px; padding:8px 12px; font-weight:600; color:#1B2430; font-size:.95rem; }
-.av { background: var(--accent); color: var(--fg); width:32px; height:32px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font-size:.75rem; font-weight:700; flex-shrink:0; }
-.empty { color:#B3261E; background:#FDECEA; border-radius:12px; padding:10px 12px; font-weight:600; font-size:.9rem; }
-.muted { color:#7a8794; }
-.section { font-weight:700; font-size:1.05rem; color:#1F3864; margin: 18px 0 8px; }
-.tbl-wrap { overflow-x:auto; background:#fff; border-radius:16px; box-shadow: 0 4px 18px rgba(31,56,100,.08); }
-table.rota { border-collapse: collapse; width:100%; font-size:.9rem; }
-table.rota th { padding:12px 10px; text-align:center; font-weight:700; background:#1F3864; color:#fff; position:sticky; top:0; white-space:nowrap; }
-table.rota td { padding:9px 10px; border-bottom:1px solid #EDF0F5; text-align:center; vertical-align:middle; }
-table.rota td.d { font-weight:700; white-space:nowrap; background:#FAFBFD; }
-table.rota tr.today td { background:#E7F1FF; }
-table.rota td.gap { background:#FDECEA; color:#B3261E; font-weight:700; }
-.mini { display:inline-block; background:#F4F6FA; border-radius:8px; padding:3px 9px; margin:2px; font-weight:500; white-space:nowrap; }
-.badge { display:inline-block; min-width:28px; padding:4px 0; border-radius:8px; font-weight:700; font-size:.82rem; }
-.legend { display:flex; flex-wrap:wrap; gap:14px; margin: 4px 0 12px; font-size:.85rem; }
-.legend span.b { display:inline-block; width:12px; height:12px; border-radius:4px; margin-right:6px; vertical-align:-1px; }
-.kpi { background:#fff; border-radius:16px; padding:16px 18px; box-shadow: 0 4px 18px rgba(31,56,100,.08); }
-.kpi .v { font-size:1.9rem; font-weight:800; color:#1F3864; line-height:1.1; }
-.kpi .l { color:#7a8794; font-weight:600; font-size:.82rem; text-transform:uppercase; letter-spacing:.4px; }
-.kpis { display:grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap:16px; margin: 8px 0 14px; }
-@media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, minmax(0,1fr)); } }
-.fair { display:flex; align-items:center; gap:22px; background:#fff; border-radius:16px; padding:18px 22px; box-shadow: 0 4px 18px rgba(31,56,100,.08); margin: 8px 0 14px; flex-wrap:wrap; }
-.fair .score { font-size:2.6rem; font-weight:800; line-height:1; }
-.fair .desc { color:#5b6775; font-size:.9rem; max-width:620px; }
-table.rota td.hi { background:#FFF1E0; color:#9A4B00; font-weight:700; }
-table.rota td.lo { background:#E6F0FF; color:#1F4E9A; font-weight:700; }
-.steps { background:#fff; border-radius:16px; padding:14px 20px; box-shadow: 0 4px 18px rgba(31,56,100,.08); font-size:.92rem; }
+
+.card {
+    background: var(--secondary-background-color);
+    color: var(--text-color);
+    border-radius: 12px;
+    padding: 15px 16px;
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    border-top: 5px solid var(--accent);
+    min-height: 132px;
+}
+.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.card .ic { font-size: 1.25rem; }
+.card .ttl { font-weight: 700; font-size: 1rem; color: var(--text-color); flex: 1; }
+.card .cnt {
+    background: var(--accent);
+    color: var(--fg);
+    font-weight: 700;
+    border-radius: 999px;
+    min-width: 26px;
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.82rem;
+    padding: 0 8px;
+}
+.chips { display: flex; flex-direction: column; gap: 7px; }
+.chip {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    background: var(--background-color);
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    border-radius: 9px;
+    padding: 7px 11px;
+    font-weight: 600;
+    color: var(--text-color);
+    font-size: 0.9rem;
+}
+.av {
+    background: var(--accent);
+    color: var(--fg);
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.72rem;
+    font-weight: 700;
+    flex-shrink: 0;
+}
+.empty {
+    color: #ef4444;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.3);
+    border-radius: 9px;
+    padding: 8px 11px;
+    font-weight: 600;
+    font-size: 0.86rem;
+}
+.muted { opacity: 0.68; }
+.section {
+    font-weight: 700;
+    font-size: 1.02rem;
+    color: var(--text-color);
+    margin: 16px 0 8px;
+}
+
+/* Adaptive Tables */
+.tbl-wrap {
+    overflow-x: auto;
+    background: var(--secondary-background-color);
+    border-radius: 12px;
+    border: 1px solid rgba(128, 128, 128, 0.22);
+}
+table.rota {
+    border-collapse: collapse;
+    width: 100%;
+    font-size: 0.88rem;
+    color: var(--text-color);
+}
+table.rota th {
+    padding: 10px 9px;
+    text-align: center;
+    font-weight: 700;
+    background: #1F3864;
+    color: #ffffff;
+    white-space: nowrap;
+}
+table.rota td {
+    padding: 8px 9px;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.16);
+    text-align: center;
+    vertical-align: middle;
+    color: var(--text-color);
+}
+table.rota td.d {
+    font-weight: 700;
+    white-space: nowrap;
+    background: rgba(128, 128, 128, 0.06);
+}
+table.rota tr.today td {
+    background: rgba(59, 130, 246, 0.14);
+}
+table.rota td.gap {
+    background: rgba(239, 68, 68, 0.14);
+    color: #ef4444;
+    font-weight: 700;
+}
+table.rota td.hi {
+    background: rgba(245, 158, 11, 0.18);
+    color: #d97706;
+    font-weight: 700;
+}
+table.rota td.lo {
+    background: rgba(59, 130, 246, 0.18);
+    color: #3b82f6;
+    font-weight: 700;
+}
+.mini {
+    display: inline-block;
+    background: var(--background-color);
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    color: var(--text-color);
+    border-radius: 6px;
+    padding: 2px 8px;
+    margin: 2px;
+    font-weight: 500;
+    white-space: nowrap;
+}
+.badge {
+    display: inline-block;
+    min-width: 26px;
+    padding: 3px 0;
+    border-radius: 6px;
+    font-weight: 700;
+    font-size: 0.8rem;
+}
+.legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 4px 0 10px; font-size: 0.84rem; color: var(--text-color); }
+.legend span.b { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 8px 0 12px; }
+@media (max-width: 700px) { .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.kpi {
+    background: var(--secondary-background-color);
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    border-radius: 12px;
+    padding: 13px 16px;
+}
+.kpi .v { font-size: 1.65rem; font-weight: 800; color: var(--text-color); line-height: 1.1; }
+.kpi .l { opacity: 0.72; font-weight: 600; font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.4px; margin-top: 3px; }
+
+.fair {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    background: var(--secondary-background-color);
+    border: 1px solid rgba(128, 128, 128, 0.22);
+    border-radius: 12px;
+    padding: 15px 18px;
+    margin: 8px 0 12px;
+    flex-wrap: wrap;
+}
+.fair .score { font-size: 2.2rem; font-weight: 800; line-height: 1; }
+.fair .desc { opacity: 0.85; font-size: 0.88rem; max-width: 640px; }
+
+.app-footer {
+    margin-top: 28px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(128, 128, 128, 0.22);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 0.84rem;
+    opacity: 0.85;
+}
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------- #
-# Settings / data loading
+# Helpers & Cached Loaders
 # --------------------------------------------------------------------------- #
 def secret(name: str, default: str = "") -> str:
-    """Streamlit secret first, then environment variable."""
     try:
         if name in st.secrets:
             return str(st.secrets[name])
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return os.environ.get(name, default)
 
@@ -107,31 +294,21 @@ def parse_cached(data: bytes):
     return parse_rota(data)
 
 
-@st.cache_data(show_spinner=False)
-def make_pdf(rng_df: pd.DataFrame, engineers: tuple, dates: tuple, subtitle: str, include_matrix: bool) -> bytes:
-    return build_rota_pdf(rng_df, list(engineers), list(dates), subtitle, include_matrix)
-
-
 def load_data():
-    """Return (bytes, source label, loaded-at text, error text)."""
-    up = st.sidebar.file_uploader("Or upload the Excel file", type=["xlsx"],
-                                  help="Use this if the SharePoint link is not publicly readable.")
+    up = st.sidebar.file_uploader("Upload Excel file (.xlsx)", type=["xlsx"])
     if up is not None:
         return up.getvalue(), "Uploaded file", datetime.now(TZ).strftime("%d %b %Y, %H:%M"), None
     err = None
     try:
         data, at = fetch_remote(secret("ROTA_URL", DEFAULT_URL))
         return data, "SharePoint (live)", at, None
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         err = str(e)
     if LOCAL_FALLBACK.exists():
-        return LOCAL_FALLBACK.read_bytes(), "Sample data (local fallback)", "—", err
+        return LOCAL_FALLBACK.read_bytes(), "Local fallback (data/Rota.xlsx)", "—", err
     return None, "No data", "—", err
 
 
-# --------------------------------------------------------------------------- #
-# HTML helpers
-# --------------------------------------------------------------------------- #
 def esc(x) -> str:
     return html.escape(str(x))
 
@@ -147,14 +324,18 @@ def card(code: str, names: list[str]) -> str:
         body = "".join(f'<div class="chip"><span class="av">{esc(initials(n))}</span>{esc(n)}</div>' for n in names)
     else:
         body = '<div class="empty">No one assigned</div>' if code in DUTY else '<div class="muted">—</div>'
-    return (f'<div class="card" style="--accent:{color};--fg:{fg}"><div class="card-head">'
-            f'<span class="ic">{icon}</span><span class="ttl">{label}</span><span class="cnt">{len(names)}</span></div>'
-            f'<div class="chips">{body}</div></div>')
+    return (
+        f'<div class="card" style="--accent:{color};--fg:{fg}"><div class="card-head">'
+        f'<span class="ic">{icon}</span><span class="ttl">{label}</span><span class="cnt">{len(names)}</span></div>'
+        f'<div class="chips">{body}</div></div>'
+    )
 
 
 def legend() -> str:
-    items = "".join(f'<span><span class="b" style="background:{c}"></span>{lab}</span>'
-                    for lab, c, _, _ in SHIFTS.values())
+    items = "".join(
+        f'<span><span class="b" style="background:{c}"></span>{lab}</span>'
+        for lab, c, _, _ in SHIFTS.values()
+    )
     return f'<div class="legend">{items}</div>'
 
 
@@ -162,7 +343,8 @@ def day_table(df: pd.DataFrame, dates: list, order: dict, today: pd.Timestamp):
     d = df.assign(o=df["engineer"].map(order)).sort_values(["date", "o"])
     by = {k: g["engineer"].tolist() for k, g in d.groupby(["date", "code"])}
     head = "<th>Date</th><th>Day</th>" + "".join(
-        f'<th style="background:{SHIFTS[c][1]};color:{SHIFTS[c][2]}">{SHIFTS[c][0]}</th>' for c in SHIFTS)
+        f'<th style="background:{SHIFTS[c][1]};color:{SHIFTS[c][2]}">{SHIFTS[c][0]}</th>' for c in SHIFTS
+    )
     rows, export = [], []
     for dt in dates:
         cls = ' class="today"' if dt == today else ""
@@ -217,27 +399,39 @@ def fairness_table(stats: pd.DataFrame) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# App
+# Session state for Admin authentication & Gmail credentials
 # --------------------------------------------------------------------------- #
-st.sidebar.markdown("### 🗓️ Rota Dashboard")
-data, source, loaded_at, err = load_data()
+if "is_admin" not in st.session_state:
+    st.session_state["is_admin"] = False
+if "show_admin_login" not in st.session_state:
+    st.session_state["show_admin_login"] = st.query_params.get("admin") == "1"
 
-if st.sidebar.button("🔄 Refresh data"):
+# Default engineer email directory (editable in Admin panel or Secrets)
+DEFAULT_EMAIL_MAP = {
+    "Waqar Ahmed": "ahmed.waqar@agritech.com.pk",
+}
+
+# --------------------------------------------------------------------------- #
+# Sidebar (Minimal data source controls)
+# --------------------------------------------------------------------------- #
+st.sidebar.markdown("### 🗓️ Rota Settings")
+data, source, loaded_at, err = load_data()
+if st.sidebar.button("🔄 Refresh rota"):
     st.cache_data.clear()
     st.rerun()
-st.sidebar.caption(f"**Source:** {source}  \n**Loaded:** {loaded_at}")
+st.sidebar.caption(f"**Source:** {source}  
+**Loaded:** {loaded_at}")
 if err:
-    with st.sidebar.expander("Why isn't the live link working?"):
+    with st.sidebar.expander("Connection details"):
         st.write(err)
-        st.caption("Set the SharePoint file to 'Anyone with the link can view', or upload the file above.")
 
 if data is None:
-    st.error("No rota data available. Upload the Excel file in the sidebar or fix the share link.")
+    st.error("No rota data available. Upload the Excel file in the sidebar or verify the share link.")
     st.stop()
 
 try:
     df, engineers = parse_cached(data)
-except Exception as e:  # noqa: BLE001
+except Exception as e:
     st.error(f"Could not read the Rota sheet: {e}")
     st.stop()
 
@@ -247,49 +441,61 @@ today = pd.Timestamp(now.date())
 all_dates = sorted(df["date"].unique())
 dmin, dmax = pd.Timestamp(all_dates[0]).date(), pd.Timestamp(all_dates[-1]).date()
 
+# =========================================================================== #
+# 1. CLEAN SINGLE-PAGE HOME VIEW (No top tabs cluttering the initial load)
+# =========================================================================== #
 st.markdown(
-    f'<div class="hero"><div><h1>{APP_TITLE}</h1><div class="sub">Plant operations · who is on duty, when</div></div>'
-    f'<div class="pill">📅 {now:%A, %d %B %Y}</div></div>', unsafe_allow_html=True)
-if source.startswith("Sample"):
-    st.warning("Showing **sample data** – the live SharePoint link could not be read. See the sidebar for details.")
+    f'<div class="hero"><div><h1>{APP_TITLE}</h1>'
+    f'<div class="sub">Plant Operations · Live Shift Schedule</div></div>'
+    f'<div class="pill">📅 {now:%A, %d %B %Y}</div></div>',
+    unsafe_allow_html=True,
+)
 
-tab_today, tab_range, tab_matrix, tab_fair, tab_share = st.tabs(
-    ["📍 Today / Day view", "📆 Date range", "👥 Roster & workload", "⚖️ Fairness", "📤 Export & share"])
-
-# ---- Today / single day ----------------------------------------------------
-with tab_today:
+c1, c2 = st.columns([1, 3])
+with c1:
     default_day = min(max(now.date(), dmin), dmax)
-    c1, c2 = st.columns([1, 3])
-    with c1:
-        pick = st.date_input("Showing day", value=default_day, min_value=dmin, max_value=dmax, format="DD/MM/YYYY")
-    pick_ts = pd.Timestamp(pick)
-    names = names_by_code(df, pick_ts, order)
-    day_has_data = any(names[c] for c in SHIFTS)
-    on_duty = sum(len(names[c]) for c in DUTY)
-    with c2:
-        label = "Today" if pick == now.date() else pick_ts.strftime("%A, %d %B %Y")
-        st.markdown(f'<div class="section" style="margin-top:28px">{label} · <span class="muted">{on_duty} engineer(s) on duty</span></div>',
-                    unsafe_allow_html=True)
-    if now.date() < dmin or now.date() > dmax:
-        st.info(f"Today ({now:%d %b %Y}) is outside the dates in the rota sheet ({dmin:%d %b %Y} – {dmax:%d %b %Y}).")
-    if not day_has_data:
-        st.info("No rota entered for this day.")
-    else:
-        st.markdown('<div class="grid4">' + "".join(card(c, names[c]) for c in DUTY) + "</div>", unsafe_allow_html=True)
-        st.markdown('<div class="grid2">' + "".join(card(c, names[c]) for c in OFF) + "</div>", unsafe_allow_html=True)
+    pick = st.date_input("Select Date", value=default_day, min_value=dmin, max_value=dmax, format="DD/MM/YYYY")
 
-    st.markdown('<div class="section">Next 7 days at a glance</div>', unsafe_allow_html=True)
-    nxt = [pd.Timestamp(d) for d in all_dates if pick_ts <= pd.Timestamp(d) <= pick_ts + pd.Timedelta(days=6)]
-    if nxt:
-        tbl, _ = day_table(df, nxt, order, today)
-        st.markdown(tbl, unsafe_allow_html=True)
+pick_ts = pd.Timestamp(pick)
+names = names_by_code(df, pick_ts, order)
+day_has_data = any(names[c] for c in SHIFTS)
+on_duty = sum(len(names[c]) for c in DUTY)
 
-# ---- Date range ------------------------------------------------------------
-with tab_range:
+with c2:
+    label = "Today" if pick == now.date() else pick_ts.strftime("%A, %d %B %Y")
+    st.markdown(
+        f'<div class="section" style="margin-top:28px">{label} · <span class="muted">{on_duty} engineer(s) on duty</span></div>',
+        unsafe_allow_html=True,
+    )
+
+if not day_has_data:
+    st.info("No rota entries found for this date.")
+else:
+    st.markdown('<div class="grid4">' + "".join(card(c, names[c]) for c in DUTY) + "</div>", unsafe_allow_html=True)
+    st.markdown('<div class="grid2">' + "".join(card(c, names[c]) for c in OFF) + "</div>", unsafe_allow_html=True)
+
+st.markdown('<div class="section">Next 7 Days Overview</div>', unsafe_allow_html=True)
+nxt = [pd.Timestamp(d) for d in all_dates if pick_ts <= pd.Timestamp(d) <= pick_ts + pd.Timedelta(days=6)]
+if nxt:
+    tbl, _ = day_table(df, nxt, order, today)
+    st.markdown(tbl, unsafe_allow_html=True)
+
+# =========================================================================== #
+# 2. BOTTOM TABS (Secondary views shifted cleanly below the main home screen)
+# =========================================================================== #
+st.markdown("---")
+bottom_tab_labels = ["📆 Date Range & CSV", "👥 Full Roster Matrix", "📅 Calendar Export (.ics)"]
+if st.session_state["is_admin"]:
+    bottom_tab_labels.append("🔐 Admin: Fairness & Auto-Email")
+
+bottom_tabs = st.tabs(bottom_tab_labels)
+
+# ---- Bottom Tab 1: Date Range ---------------------------------------------
+with bottom_tabs[0]:
     monday = now.date() - timedelta(days=now.weekday())
     d0 = min(max(monday, dmin), dmax)
     d1 = min(d0 + timedelta(days=6), dmax)
-    sel = st.date_input("Select a date range", value=(d0, d1), min_value=dmin, max_value=dmax, format="DD/MM/YYYY")
+    sel = st.date_input("Select date range", value=(d0, d1), min_value=dmin, max_value=dmax, format="DD/MM/YYYY", key="rng_in")
     if isinstance(sel, (tuple, list)):
         a, b = (sel[0], sel[1]) if len(sel) == 2 else (sel[0], sel[0])
     else:
@@ -307,201 +513,256 @@ with tab_range:
             '<div class="kpis">'
             f'<div class="kpi"><div class="v">{len(dates)}</div><div class="l">Days</div></div>'
             f'<div class="kpi"><div class="v">{len(engineers)}</div><div class="l">Engineers</div></div>'
-            f'<div class="kpi"><div class="v">{gaps}</div><div class="l">Days with uncovered shift</div></div>'
-            f'<div class="kpi"><div class="v">{leave_days}</div><div class="l">Leave days taken</div></div>'
-            "</div>", unsafe_allow_html=True)
+            f'<div class="kpi"><div class="v">{gaps}</div><div class="l">Uncovered Shifts</div></div>'
+            f'<div class="kpi"><div class="v">{leave_days}</div><div class="l">Leave Days</div></div>'
+            "</div>",
+            unsafe_allow_html=True,
+        )
         st.markdown(legend(), unsafe_allow_html=True)
         tbl, export = day_table(rng, dates, order, today)
         st.markdown(tbl, unsafe_allow_html=True)
+        st.download_button(
+            "⬇️ Download CSV",
+            export.to_csv(index=False).encode(),
+            file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.csv",
+            mime="text/csv",
+        )
 
-        st.markdown('<div class="section">Download</div>', unsafe_allow_html=True)
-        inc_matrix = st.checkbox("Include roster matrix page in the PDF", value=True)
-        subtitle = f"{a:%d %b %Y} - {b:%d %b %Y}"
-        bc1, bc2, _ = st.columns([1, 1, 2])
-        with bc1:
-            try:
-                pdf = make_pdf(rng, tuple(engineers), tuple(dates), subtitle, inc_matrix)
-                st.download_button("🖨️ Printable PDF", pdf, file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.pdf",
-                                   mime="application/pdf")
-            except Exception as e:  # noqa: BLE001
-                st.error(f"Could not create the PDF: {e}")
-        with bc2:
-            st.download_button("⬇️ CSV", export.to_csv(index=False).encode(),
-                               file_name=f"rota_{a:%Y%m%d}_{b:%Y%m%d}.csv", mime="text/csv")
-
-# ---- Roster & workload -----------------------------------------------------
-with tab_matrix:
+# ---- Bottom Tab 2: Full Roster Matrix -------------------------------------
+with bottom_tabs[1]:
     if not dates:
-        st.info("Pick a date range in the previous tab first.")
+        st.info("Select a valid date range in the Date Range tab.")
     else:
-        chosen = st.multiselect("Engineers", engineers, default=engineers)
+        chosen = st.multiselect("Filter engineers", engineers, default=engineers)
         engs = [e for e in engineers if e in chosen]
         st.markdown(legend(), unsafe_allow_html=True)
-        st.markdown('<div class="section">Roster matrix</div>', unsafe_allow_html=True)
         st.markdown(matrix_table(rng[rng["engineer"].isin(engs)], dates, engs, today), unsafe_allow_html=True)
 
-        st.markdown('<div class="section">Workload in selected range</div>', unsafe_allow_html=True)
-        cnt = (rng[rng["engineer"].isin(engs)].assign(Shift=lambda x: x["code"].map(lambda c: SHIFTS[c][0]))
-               .groupby(["engineer", "Shift"]).size().reset_index(name="Days"))
-        if cnt.empty:
-            st.info("Nothing to chart.")
-        else:
-            chart = (alt.Chart(cnt).mark_bar(cornerRadiusTopRight=4, cornerRadiusBottomRight=4)
-                     .encode(y=alt.Y("engineer:N", sort=engs, title=None),
-                             x=alt.X("Days:Q", stack="zero", title="Days"),
-                             color=alt.Color("Shift:N", legend=alt.Legend(orient="bottom", title=None),
-                                             scale=alt.Scale(domain=[v[0] for v in SHIFTS.values()],
-                                                             range=[v[1] for v in SHIFTS.values()])),
-                             tooltip=["engineer", "Shift", "Days"])
-                     .properties(width="container", height=max(180, 44 * len(engs))))
-            st.altair_chart(chart)
-
-# ---- Fairness --------------------------------------------------------------
-with tab_fair:
-    st.markdown('<div class="section" style="margin-top:0">Workload fairness</div>', unsafe_allow_html=True)
-    fsel = st.date_input("Period to analyse", value=(dmin, dmax), min_value=dmin, max_value=dmax,
-                         format="DD/MM/YYYY", key="fair_range")
-    if isinstance(fsel, (tuple, list)):
-        fa, fb = (fsel[0], fsel[1]) if len(fsel) == 2 else (fsel[0], fsel[0])
-    else:
-        fa = fb = fsel
-    stats = workload_stats(df, engineers, fa, fb)
-    if stats.empty:
-        st.info("No rota entries in this period.")
-    else:
-        score = balance_score(stats)
-        if score is None:
-            st.info("At least two engineers with entries are needed to compare workloads.")
-        else:
-            tone, word = (("#2E8B57", "Well balanced") if score >= 85 else
-                          ("#D98E04", "Fairly balanced") if score >= 70 else ("#C0392B", "Uneven"))
-            st.markdown(
-                f'<div class="fair"><div><div class="score" style="color:{tone}">{score:.0f}<span style="font-size:1rem"> / 100</span></div>'
-                f'<div style="font-weight:700;color:{tone}">{word}</div></div>'
-                '<div class="desc"><b>Balance score</b> compares how evenly duty days (40%), night shifts (40%) and '
-                'weekend duty (20%) are spread across engineers: 100 means identical loads. It is a simple guide, not a rule. '
-                'Leave days are not counted as duty.</div></div>', unsafe_allow_html=True)
-        st.markdown('<div class="legend"><span><span class="b" style="background:#FFF1E0;border:1px solid #9A4B00"></span>'
-                    'Well above team average</span><span><span class="b" style="background:#E6F0FF;border:1px solid #1F4E9A"></span>'
-                    'Well below team average</span><span class="muted">(flagged when more than 20% and at least 1 day from the average; '
-                    'weekend = Saturday and Sunday)</span></div>', unsafe_allow_html=True)
-        st.markdown(fairness_table(stats), unsafe_allow_html=True)
-
-        metric = st.selectbox("Chart", ["Duty days", "Night", "Weekend duty", "Longest streak"], index=1)
-        cdf = stats[["Engineer", metric]].copy()
-        flags = balance_flags(stats[metric]) if metric != "Longest streak" else ["ok"] * len(stats)
-        cdf["Load"] = [{"high": "Above average", "low": "Below average", "ok": "Around average"}[f] for f in flags]
-        mean = float(stats[metric].mean())
-        base = alt.Chart(cdf).encode(
-            x=alt.X("Engineer:N", sort=list(stats["Engineer"]), title=None, axis=alt.Axis(labelAngle=0)),
-            y=alt.Y(f"{metric}:Q", title=metric))
-        bars = base.mark_bar(cornerRadiusTopLeft=5, cornerRadiusTopRight=5).encode(
-            color=alt.Color("Load:N", legend=alt.Legend(orient="bottom", title=None),
-                            scale=alt.Scale(domain=["Above average", "Around average", "Below average"],
-                                            range=["#F08A4B", "#4FA36A", "#2F5597"])),
-            tooltip=["Engineer", metric, "Load"])
-        rule = alt.Chart(pd.DataFrame({"m": [mean]})).mark_rule(strokeDash=[6, 4], color="#1B2430").encode(y="m:Q")
-        st.altair_chart((bars + rule).properties(width="container", height=300))
-        st.caption(f"Dashed line = team average ({mean:.1f}).")
-
-# ---- Export & share --------------------------------------------------------
-with tab_share:
-    # ---------- Calendar
-    st.markdown('<div class="section" style="margin-top:0">📅 Calendar export (.ics)</div>', unsafe_allow_html=True)
-    st.caption("Add your shifts to Google / Apple / Outlook calendar on your phone or computer.")
+# ---- Bottom Tab 3: Calendar Export (.ics) ---------------------------------
+with bottom_tabs[2]:
     cc1, cc2 = st.columns(2)
     with cc1:
         who = st.selectbox("Engineer", ["All engineers"] + engineers)
     with cc2:
-        cs = st.date_input("Dates", value=(min(max(now.date(), dmin), dmax), dmax), min_value=dmin, max_value=dmax,
-                           format="DD/MM/YYYY", key="ics_range")
+        cs = st.date_input(
+            "Export dates",
+            value=(min(max(now.date(), dmin), dmax), dmax),
+            min_value=dmin,
+            max_value=dmax,
+            format="DD/MM/YYYY",
+            key="ics_range",
+        )
     if isinstance(cs, (tuple, list)):
         ca, cb = (cs[0], cs[1]) if len(cs) == 2 else (cs[0], cs[0])
     else:
         ca = cb = cs
+
     oc1, oc2 = st.columns(2)
     with oc1:
-        inc_off = st.checkbox("Also add Rest and Leave as all-day entries", value=False)
+        inc_off = st.checkbox("Include Rest & Leave days", value=False)
     with oc2:
-        remind = st.selectbox("Reminder before shift", [0, 15, 30, 60, 120], index=3,
-                              format_func=lambda m: "None" if m == 0 else f"{m} minutes")
+        remind = st.selectbox(
+            "Reminder before shift",
+            [0, 15, 30, 60, 120],
+            index=3,
+            format_func=lambda m: "None" if m == 0 else f"{m} minutes",
+        )
+
     times: dict = {}
-    with st.expander("Shift times (assumed – edit to match your plant)"):
-        st.caption("Defaults are typical hours, not taken from your rota file. Night shift ending earlier than it starts runs into the next day.")
+    with st.expander("Shift timings"):
         for code in DUTY:
             t0, t1 = DEFAULT_SHIFT_TIMES[code]
             x1, x2 = st.columns(2)
-            h0, m0 = map(int, t0.split(":")); h1, m1 = map(int, t1.split(":"))
+            h0, m0 = map(int, t0.split(":"))
+            h1, m1 = map(int, t1.split(":"))
             s0 = x1.time_input(f"{SHIFTS[code][0]} start", value=dtime(h0, m0), step=900, key=f"t0_{code}")
             s1 = x2.time_input(f"{SHIFTS[code][0]} end", value=dtime(h1, m1), step=900, key=f"t1_{code}")
             times[code] = (s0.strftime("%H:%M"), s1.strftime("%H:%M"))
+
     ics_engs = engineers if who == "All engineers" else [who]
     ics = build_ics(df, ics_engs, ca, cb, times, include_off=inc_off, reminder_min=remind)
     n_events = ics.decode().count("BEGIN:VEVENT")
     fname = ("team" if who == "All engineers" else who.replace(" ", "_").lower()) + f"_shifts_{ca:%Y%m%d}_{cb:%Y%m%d}.ics"
-    st.download_button(f"📥 Download calendar file ({n_events} events)", ics, file_name=fname, mime="text/calendar",
-                       disabled=n_events == 0)
-    st.caption("Open the downloaded file and choose “Add to calendar”. If the rota changes later, delete the old shifts "
-               "before importing again – some calendar apps create duplicates.")
+    st.download_button(
+        f"📥 Download Calendar ({n_events} events)",
+        ics,
+        file_name=fname,
+        mime="text/calendar",
+        disabled=n_events == 0,
+    )
 
-    # ---------- E-mail
-    st.markdown('<div class="section">✉️ Daily rota e-mail</div>', unsafe_allow_html=True)
-    ec1, ec2 = st.columns([1, 2])
-    with ec1:
-        mail_day = st.date_input("Rota day", value=min(max(now.date(), dmin), dmax), min_value=dmin, max_value=dmax,
-                                 format="DD/MM/YYYY", key="mail_day")
-    with ec2:
-        recips = st.text_input("Send to (comma-separated e-mail addresses)", value=secret("MAIL_TO"))
-    app_url = secret("APP_URL")
-    subject, mtext, mhtml = build_email(df, engineers, pd.Timestamp(mail_day), app_url or None)
-    with st.expander("Preview e-mail", expanded=False):
-        st.caption(f"Subject: {subject}")
-        st.markdown(mhtml, unsafe_allow_html=True)
-    smtp = {"host": secret("SMTP_HOST"), "port": secret("SMTP_PORT", "587"), "user": secret("SMTP_USER"),
-            "password": secret("SMTP_PASSWORD"), "sender": secret("MAIL_FROM")}
-    if smtp["host"] and smtp["user"] and smtp["password"]:
-        pin_needed = secret("ADMIN_PIN")
-        pin_ok = True
-        if pin_needed:
-            pin_ok = st.text_input("Admin PIN", type="password") == pin_needed
-        if st.button("📨 Send this e-mail now", disabled=not pin_ok):
-            to = [x.strip() for x in recips.split(",") if x.strip()]
-            if not to:
-                st.error("Enter at least one recipient.")
+# ---- Bottom Tab 4 (ADMIN ONLY): Workload Fairness & Instant Gmail Sender ---
+if st.session_state["is_admin"]:
+    with bottom_tabs[3]:
+        admin_sub1, admin_sub2 = st.tabs(["⚖️ Workload Fairness", "✉️ Instant Gmail Dispatch"])
+
+        # --- Subtab A: Workload Fairness
+        with admin_sub1:
+            fsel = st.date_input(
+                "Analysis period",
+                value=(dmin, dmax),
+                min_value=dmin,
+                max_value=dmax,
+                format="DD/MM/YYYY",
+                key="fair_range",
+            )
+            if isinstance(fsel, (tuple, list)):
+                fa, fb = (fsel[0], fsel[1]) if len(fsel) == 2 else (fsel[0], fsel[0])
             else:
-                try:
-                    send_email(smtp, to, subject, mtext, mhtml)
-                    st.success(f"Sent to {len(to)} recipient(s).")
-                except Exception as e:  # noqa: BLE001
-                    st.error(f"Could not send: {e}")
-    else:
-        st.info("To send e-mails, add SMTP settings in the app's Secrets (SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, "
-                "MAIL_FROM, MAIL_TO). Optional: ADMIN_PIN to protect the send button.")
-    st.markdown('<div class="steps"><b>Automatic every morning:</b> the repo includes a GitHub Action '
-                '(<code>.github/workflows/daily_rota_email.yml</code>) that e-mails today’s rota at 07:00 Pakistan time. '
-                'Add the same settings as repository secrets (see README) and it runs by itself, even when this app is asleep.</div>',
-                unsafe_allow_html=True)
+                fa = fb = fsel
+            stats = workload_stats(df, engineers, fa, fb)
+            if stats.empty:
+                st.info("No rota entries in this period.")
+            else:
+                score = balance_score(stats)
+                if score is not None:
+                    tone, word = (
+                        ("#2E8B57", "Well balanced") if score >= 85
+                        else ("#D98E04", "Fairly balanced") if score >= 70
+                        else ("#C0392B", "Uneven")
+                    )
+                    st.markdown(
+                        f'<div class="fair"><div><div class="score" style="color:{tone}">{score:.0f}<span style="font-size:1rem"> / 100</span></div>'
+                        f'<div style="font-weight:700;color:{tone}">{word}</div></div>'
+                        '<div class="desc"><b>Balance score</b> compares duty days (40%), night shifts (40%), and '
+                        'weekend duty (20%) across engineers. Highlighted cells indicate >20% deviation from team average.</div></div>',
+                        unsafe_allow_html=True,
+                    )
+                st.markdown(fairness_table(stats), unsafe_allow_html=True)
 
-    # ---------- QR + phone shortcut
-    st.markdown('<div class="section">📱 QR code & phone shortcut</div>', unsafe_allow_html=True)
-    url = st.text_input("Your app's web address", value=secret("APP_URL"),
-                        placeholder="https://yourname-rota-dashboard.streamlit.app")
-    q1, q2 = st.columns([1, 2])
-    if url.strip().lower().startswith(("http://", "https://")):
-        with q1:
-            png = build_qr_png(url.strip())
-            st.image(png, width=220)
-        with q2:
-            st.download_button("⬇️ QR code (PNG)", png, file_name="rota_qr.png", mime="image/png")
-            st.download_button("🖨️ Printable poster for the control room (PDF)", build_qr_poster_pdf(url.strip()),
-                               file_name="rota_qr_poster.pdf", mime="application/pdf")
-    else:
-        q2.info("Paste your app's address above to create a QR code and poster.")
-    st.markdown(
-        '<div class="steps"><b>Add to phone home screen (one-tap shortcut)</b><br>'
-        '<b>iPhone (Safari):</b> open the app → tap the Share button → <i>Add to Home Screen</i> → Add.<br>'
-        '<b>Android (Chrome):</b> open the app → tap ⋮ menu → <i>Add to Home screen</i> (or <i>Install app</i>) → Add.<br>'
-        '<span class="muted">This creates an icon that opens the dashboard like an app. It is a shortcut to the website, '
-        'so it needs an internet connection.</span></div>', unsafe_allow_html=True)
+                # Native lightweight Streamlit bar chart (no heavy Altair overhead)
+                metric = st.selectbox("Compare metric", ["Duty days", "Night", "Weekend duty", "Longest streak"], index=0)
+                st.bar_chart(stats.set_index("Engineer")[metric], height=260)
 
-st.caption("Data is read from the “Rota” sheet and refreshes every 5 minutes (or press Refresh).")
+        # --- Subtab B: One-Click Gmail Dispatch
+        with admin_sub2:
+            st.markdown("#### Quick Auto-Email via Gmail")
+            st.caption("Enter your Gmail address & Google App Password once below (or store in `.streamlit/secrets.toml` as `SMTP_USER` and `SMTP_PASSWORD`).")
+
+            g1, g2 = st.columns(2)
+            with g1:
+                gmail_user = st.text_input(
+                    "Sender Gmail Address",
+                    value=st.session_state.get("gmail_user", secret("SMTP_USER", "ahmed.waqar@agritech.com.pk")),
+                    key="gmail_user_in",
+                )
+            with g2:
+                gmail_pass = st.text_input(
+                    "Gmail App Password (16 chars)",
+                    value=st.session_state.get("gmail_pass", secret("SMTP_PASSWORD", "")),
+                    type="password",
+                    help="Generate an App Password in Google Account → Security → 2-Step Verification → App passwords.",
+                    key="gmail_pass_in",
+                )
+            st.session_state["gmail_user"] = gmail_user.strip()
+            st.session_state["gmail_pass"] = gmail_pass.strip()
+
+            st.markdown("---")
+            mode = st.radio(
+                "Email Type",
+                ["Individual Engineer Schedule (7 Days)", "Full Daily Team Rota"],
+                horizontal=True,
+            )
+
+            e_col1, e_col2, e_col3 = st.columns([1.3, 1.5, 1])
+            with e_col1:
+                selected_eng = st.selectbox("Select Engineer", ["— Custom / Manual Email —"] + engineers)
+            with e_col2:
+                default_to = DEFAULT_EMAIL_MAP.get(selected_eng, "") if selected_eng != "— Custom / Manual Email —" else ""
+                recipient_input = st.text_input(
+                    "Engineer Name or Email Address",
+                    value=default_to,
+                    placeholder="e.g. engineer@agritech.com.pk",
+                )
+            with e_col3:
+                send_date = st.date_input(
+                    "Start / Rota Date",
+                    value=min(max(now.date(), dmin), dmax),
+                    min_value=dmin,
+                    max_value=dmax,
+                    format="DD/MM/YYYY",
+                    key="admin_mail_date",
+                )
+
+            # Resolve recipient email if user typed a known name
+            resolved_email = recipient_input.strip()
+            if resolved_email and "@" not in resolved_email:
+                matched = next((v for k, v in DEFAULT_EMAIL_MAP.items() if k.lower() == resolved_email.lower()), "")
+                if matched:
+                    resolved_email = matched
+
+            app_url = secret("APP_URL")
+            if mode.startswith("Individual"):
+                target_name = selected_eng if selected_eng != "— Custom / Manual Email —" else (recipient_input.strip() or "Engineer")
+                subj, txt_body, html_body = build_personal_email(df, target_name, pd.Timestamp(send_date), days=7, app_url=app_url or None)
+            else:
+                subj, txt_body, html_body = build_email(df, engineers, pd.Timestamp(send_date), app_url or None)
+
+            with st.expander("Preview Email Content", expanded=False):
+                st.caption(f"**To:** {resolved_email or '(enter email above)'} | **Subject:** {subj}")
+                st.markdown(html_body, unsafe_allow_html=True)
+
+            if st.button("📨 Send Email Now", type="primary"):
+                if not st.session_state["gmail_user"] or not st.session_state["gmail_pass"]:
+                    st.error("Please enter your Gmail address and Gmail App Password above.")
+                elif not resolved_email or "@" not in resolved_email:
+                    st.error("Please enter a valid recipient email address.")
+                else:
+                    recipients = [x.strip() for x in resolved_email.split(",") if x.strip()]
+                    smtp_cfg = {
+                        "host": "smtp.gmail.com",
+                        "port": 587,
+                        "user": st.session_state["gmail_user"],
+                        "password": st.session_state["gmail_pass"],
+                        "sender": st.session_state["gmail_user"],
+                    }
+                    try:
+                        with st.spinner("Sending via Gmail..."):
+                            send_email(smtp_cfg, recipients, subj, txt_body, html_body)
+                        st.success(f"Email successfully sent to {', '.join(recipients)}!")
+                    except Exception as e:
+                        st.error(f"Gmail send failed: {e}")
+
+# =========================================================================== #
+# 3. FOOTER WITH AUTHOR ATTRIBUTION & DISCREET ADMIN TRIGGER
+# =========================================================================== #
+st.markdown(
+    '<div class="app-footer">'
+    '<div>Created by <b>Waqar Ahmed Tunio</b> (<a href="mailto:ahmed.waqar@agritech.com.pk">ahmed.waqar@agritech.com.pk</a>)</div>'
+    '<div>Auto-refreshes every 5 min</div>'
+    '</div>',
+    unsafe_allow_html=True,
+)
+
+# Discreet subtle admin toggle in the bottom-right corner
+_, _, _, admin_col = st.columns([4, 4, 3, 1])
+with admin_col:
+    if not st.session_state["is_admin"]:
+        if st.button("·", key="hidden_admin_btn", help="Admin Access"):
+            st.session_state["show_admin_login"] = not st.session_state["show_admin_login"]
+    else:
+        if st.button("Logout", key="admin_logout_btn"):
+            st.session_state["is_admin"] = False
+            st.session_state["show_admin_login"] = False
+            st.rerun()
+
+if st.session_state["show_admin_login"] and not st.session_state["is_admin"]:
+    with st.container():
+        lc1, lc2, lc3 = st.columns([2, 1.5, 1])
+        with lc1:
+            admin_pwd = st.text_input(
+                "Admin Password / PIN",
+                type="password",
+                placeholder="Enter admin password",
+                label_visibility="collapsed",
+                key="admin_pwd_input",
+            )
+        with lc2:
+            if st.button("Unlock Admin", key="admin_unlock_btn"):
+                expected_pin = secret("ADMIN_PIN", "admin123")
+                if admin_pwd == expected_pin:
+                    st.session_state["is_admin"] = True
+                    st.session_state["show_admin_login"] = False
+                    st.rerun()
+                else:
+                    st.error("Invalid credentials")
