@@ -21,7 +21,8 @@ import streamlit as st
 
 from rota_core import (
     APP_TITLE, DEFAULT_SHIFT_TIMES, DEFAULT_URL, DUTY, EMAIL_SENDER_NAME, OFF, SHIFTS, TZ,
-    balance_flags, balance_score, build_email, build_ics, build_personal_email, build_weekly_email,
+    balance_flags, balance_score, build_email, build_ics, build_personal_email, build_range_email,
+    build_weekly_email,
     download_bytes, names_by_code, parse_rota, send_email, workload_stats,
 )
 
@@ -260,13 +261,15 @@ table.rota td.lo {
     padding-top: 14px;
     border-top: 1px solid rgba(128, 128, 128, 0.22);
     display: flex;
-    justify-content: space-between;
+    flex-direction: column;
+    justify-content: center;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
+    text-align: center;
+    gap: 4px;
     font-size: 0.84rem;
     opacity: 0.85;
 }
+.app-footer a { color: var(--text-color); font-weight: 700; }
 </style>
 """
 st.markdown(CSS, unsafe_allow_html=True)
@@ -664,7 +667,8 @@ if st.session_state["is_admin"]:
                 "Email Type",
                 [
                     "Full Week Team Rota (Monday to Sunday)",
-                    "Individual Engineer Schedule (Monday to Sunday)",
+                    "Custom Date Range Team Rota",
+                    "Individual Engineer Schedule",
                     "Full Daily Team Rota",
                 ],
                 horizontal=True,
@@ -674,7 +678,7 @@ if st.session_state["is_admin"]:
             app_url = secret("APP_URL")
 
             if mode.startswith("Individual"):
-                e_col1, e_col2, e_col3 = st.columns([1.3, 1.5, 1])
+                e_col1, e_col2 = st.columns([1.3, 1.5])
                 with e_col1:
                     selected_eng = st.selectbox("Select Engineer", ["— Custom / Manual Email —"] + engineers)
                 with e_col2:
@@ -684,21 +688,55 @@ if st.session_state["is_admin"]:
                         value=default_to,
                         placeholder="e.g. engineer@agritech.com.pk",
                     )
-                with e_col3:
-                    send_date = st.date_input(
-                        "Week Starting (Monday)",
-                        value=default_monday,
-                        min_value=dmin,
-                        max_value=dmax,
-                        format="DD/MM/YYYY",
-                        key="admin_ind_date",
-                    )
-                wk_monday = send_date - timedelta(days=send_date.weekday())
-                if send_date != wk_monday:
-                    st.caption(f"Aligned to week: **Monday, {wk_monday:%d %b %Y}** to **Sunday, {wk_monday + timedelta(days=6):%d %b %Y}**")
+                ind_range = st.date_input(
+                    "Select dates",
+                    value=(default_monday, min(default_monday + timedelta(days=6), dmax)),
+                    min_value=dmin,
+                    max_value=dmax,
+                    format="DD/MM/YYYY",
+                    key="admin_ind_range",
+                )
+                if isinstance(ind_range, (tuple, list)):
+                    ind_a, ind_b = (ind_range[0], ind_range[1]) if len(ind_range) == 2 else (ind_range[0], ind_range[0])
+                else:
+                    ind_a = ind_b = ind_range
+                ind_days = (ind_b - ind_a).days + 1
+                st.caption(f"Selected: **{ind_a:%A, %d %b %Y}** to **{ind_b:%A, %d %b %Y}** ({ind_days} day{'s' if ind_days != 1 else ''})")
 
                 target_name = selected_eng if selected_eng != "— Custom / Manual Email —" else (recipient_input.strip() or "Engineer")
-                subj, txt_body, html_body = build_personal_email(df, target_name, pd.Timestamp(wk_monday), days=7, app_url=app_url or None)
+                subj, txt_body, html_body = build_personal_email(df, target_name, pd.Timestamp(ind_a), days=ind_days, app_url=app_url or None)
+
+            elif mode.startswith("Custom Date Range"):
+                r_col1, r_col2 = st.columns([1.8, 1])
+                with r_col1:
+                    recipient_input = st.text_input(
+                        "Recipient Email Address(es) (comma-separated)",
+                        value=secret("MAIL_TO", "ahmed.waqar@agritech.com.pk"),
+                        placeholder="e.g. team@agritech.com.pk, engineer@agritech.com.pk",
+                        key="admin_range_to",
+                    )
+                with r_col2:
+                    st.caption("Pick any start and end date below (up to 31 days).")
+                range_sel = st.date_input(
+                    "Select dates",
+                    value=(default_monday, min(default_monday + timedelta(days=6), dmax)),
+                    min_value=dmin,
+                    max_value=dmax,
+                    format="DD/MM/YYYY",
+                    key="admin_range_date",
+                )
+                if isinstance(range_sel, (tuple, list)):
+                    range_a, range_b = (range_sel[0], range_sel[1]) if len(range_sel) == 2 else (range_sel[0], range_sel[0])
+                else:
+                    range_a = range_b = range_sel
+                range_days = (range_b - range_a).days + 1
+                if range_days > 31:
+                    st.warning("That range is over 31 days, so the email will cover only the first 31 days.")
+                    range_b = range_a + timedelta(days=30)
+                    range_days = 31
+                st.caption(f"Selected: **{range_a:%A, %d %b %Y}** to **{range_b:%A, %d %b %Y}** ({range_days} day{'s' if range_days != 1 else ''})")
+
+                subj, txt_body, html_body = build_range_email(df, engineers, pd.Timestamp(range_a), pd.Timestamp(range_b), app_url or None)
 
             elif mode.startswith("Full Week"):
                 w_col1, w_col2 = st.columns([1.8, 1])
@@ -780,7 +818,8 @@ if st.session_state["is_admin"]:
 # =========================================================================== #
 st.markdown(
     '<div class="app-footer">'
-    '<div>Created by <b>Waqar Ahmed Tunio</b> (<a href="mailto:ahmed.waqar@agritech.com.pk">ahmed.waqar@agritech.com.pk</a>)</div>'
+    '<div>Created by <a href="https://www.linkedin.com/in/wikitunio" target="_blank">Waqar Ahmed Tunio</a> '
+    '(<a href="mailto:ahmed.waqar@agritech.com.pk">ahmed.waqar@agritech.com.pk</a>)</div>'
     '<div>Auto-refreshes every 5 min</div>'
     '</div>',
     unsafe_allow_html=True,

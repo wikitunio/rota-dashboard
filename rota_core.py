@@ -29,6 +29,9 @@ from openpyxl import load_workbook
 # --------------------------------------------------------------------------- #
 APP_TITLE = "Engineers Shift Rota"
 EMAIL_SENDER_NAME = "Shift Engineer Rota"
+CREATOR_NAME = "Waqar Ahmed Tunio"
+CREATOR_EMAIL = "ahmed.waqar@agritech.com.pk"
+LINKEDIN_URL = "https://www.linkedin.com/in/wikitunio"
 SHEET_NAME = "Rota"
 TZ = ZoneInfo(os.environ.get("ROTA_TZ", "Asia/Karachi"))
 
@@ -314,6 +317,25 @@ def build_ics(df: pd.DataFrame, engineers: list[str], start, end, times: dict,
 # --------------------------------------------------------------------------- #
 # Outlook-Safe, Modern HTML Email Templates
 # --------------------------------------------------------------------------- #
+def _greeting_html(addressee: str, intro: str) -> str:
+    """Professional opening: 'Dear ..., please find below ...'."""
+    return (
+        f'<p style="margin:0 0 8px 0;font-size:14px;color:#0F172A;line-height:1.6;">'
+        f'Dear {html.escape(addressee)},</p>'
+        f'<p style="margin:0 0 16px 0;font-size:14px;color:#1E293B;line-height:1.6;">{intro}</p>'
+    )
+
+
+def _closing_html() -> str:
+    return (
+        '<p style="margin:18px 0 0 0;font-size:14px;color:#1E293B;line-height:1.6;">'
+        'Kindly plan your duties accordingly. In case of any change or swap, '
+        'please inform the shift in-charge in advance.</p>'
+        '<p style="margin:14px 0 0 0;font-size:14px;color:#1E293B;line-height:1.6;">'
+        'Best regards,<br><strong>Shift Engineer Rota</strong></p>'
+    )
+
+
 def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None = None) -> str:
     """Wrap email content in a clean, Outlook/Gmail-compatible table layout."""
     cta_block = ""
@@ -347,12 +369,14 @@ def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None
         f'<tr><td style="padding:22px 28px 10px 28px;">{inner_html}</td></tr>'
         # Optional CTA Button
         f'{cta_block}'
-        # Footer
-        '<tr><td style="padding:18px 28px 22px 28px;">'
+        # Footer — centred, creator name hyperlinked to LinkedIn
+        '<tr><td align="center" style="padding:18px 28px 22px 28px;">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-top:1px solid #E2E8F0;padding-top:14px;">'
-        '<tr><td style="font-size:12px;color:#64748B;line-height:1.5;">'
+        '<tr><td align="center" style="font-size:12px;color:#64748B;line-height:1.5;text-align:center;">'
         'Sent automatically by <strong style="color:#1F3864;">Shift Engineer Rota</strong><br>'
-        'Created by <strong>Waqar Ahmed Tunio</strong> (ahmed.waqar@agritech.com.pk)'
+        'Created by <a href="https://www.linkedin.com/in/wikitunio" target="_blank" '
+        'style="color:#1F3864;font-weight:700;text-decoration:none;">Waqar Ahmed Tunio</a> '
+        '(<a href="mailto:ahmed.waqar@agritech.com.pk" style="color:#64748B;text-decoration:none;">ahmed.waqar@agritech.com.pk</a>)'
         '</td></tr></table></td></tr>'
         '</table></td></tr></table></body></html>'
     )
@@ -371,7 +395,12 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
     gaps = [SHIFTS[c][0] for c in ("M", "E", "N") if not today_n[c]]
 
     # Plain text fallback
-    lines = [f"{APP_TITLE} - {nice}", ""]
+    lines = [
+        f"Dear Shift Engineers,",
+        "",
+        f"Please find below the rota for {nice}.",
+        "",
+    ]
     for c in SHIFTS:
         lines.append(f"{SHIFTS[c][0]:<9}: " + (", ".join(today_n[c]) or ("NOT ASSIGNED" if c in "MEN" else "-")))
     if gaps:
@@ -379,6 +408,13 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
     if has_tom:
         lines += ["", f"Tomorrow ({tomorrow:%a %d %b}):"]
         lines += [f"  {SHIFTS[c][0]}: " + (", ".join(tom_n[c]) or "-") for c in DUTY]
+    lines += [
+        "",
+        "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
+        "",
+        "Best regards,",
+        "Shift Engineer Rota",
+    ]
     if app_url:
         lines += ["", f"Live Dashboard: {app_url}"]
     text = "\n".join(lines)
@@ -452,28 +488,50 @@ def build_email(df: pd.DataFrame, engineers: list[str], day, app_url: str | None
             f'{tom_rows}</table>'
         )
 
-    body = _email_shell("Daily Shift Duty Rota", nice, warn_html + table_html + tom_html, app_url)
+    greeting = _greeting_html(
+        "Shift Engineers",
+        f"Please find below the rota for <strong>{html.escape(nice)}</strong>.",
+    )
+    body = _email_shell(
+        "Daily Shift Duty Rota", nice,
+        greeting + warn_html + table_html + tom_html + _closing_html(), app_url,
+    )
     return subject, text, body
 
 
-def build_weekly_email(df: pd.DataFrame, engineers: list[str], week_start, app_url: str | None = None):
-    """Return (subject, plain_text, html) for the full week rota (Monday to Sunday)."""
+def build_range_email(df: pd.DataFrame, engineers: list[str], start, end, app_url: str | None = None):
+    """Return (subject, plain_text, html) for the team rota over any date range."""
     order = {e: i for i, e in enumerate(engineers)}
-    s = pd.Timestamp(week_start)
-    # Snap to Monday if not already Monday
-    monday = s - pd.Timedelta(days=s.weekday())
-    sunday = monday + pd.Timedelta(days=6)
-    days_list = [monday + pd.Timedelta(days=i) for i in range(7)]
+    monday = pd.Timestamp(start)
+    sunday = pd.Timestamp(end)
+    if sunday < monday:
+        monday, sunday = sunday, monday
+    n_days = (sunday - monday).days + 1
+    if n_days > 31:
+        raise ValueError("Date range is too long — please select 31 days or fewer.")
+    days_list = [monday + pd.Timedelta(days=i) for i in range(n_days)]
 
-    subject = f"Weekly Shift Rota ({monday:%d %b} - {sunday:%d %b %Y})"
-    subtitle = f"Monday, {monday:%d %B %Y} to Sunday, {sunday:%d %B %Y}"
+    subject = f"Shift Rota ({monday:%d %b} - {sunday:%d %b %Y})"
+    subtitle = f"{monday:%A, %d %B %Y} to {sunday:%A, %d %B %Y}"
 
     # Plain text fallback
-    lines = [f"{APP_TITLE} - Weekly Schedule ({monday:%d %b} to {sunday:%d %b %Y})", ""]
+    lines = [
+        "Dear Shift Engineers,",
+        "",
+        f"Please find below the rota from {monday:%A, %d %B %Y} to {sunday:%A, %d %B %Y}.",
+        "",
+    ]
     for d in days_list:
         by_c = names_by_code(df, d, order)
         parts = [f"{SHIFTS[c][0]}: {', '.join(by_c[c]) or '-'}" for c in DUTY]
         lines.append(f"{d:%a %d %b}: " + " | ".join(parts))
+    lines += [
+        "",
+        "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
+        "",
+        "Best regards,",
+        "Shift Engineer Rota",
+    ]
     if app_url:
         lines += ["", f"Live Dashboard: {app_url}"]
     text = "\n".join(lines)
@@ -533,8 +591,25 @@ def build_weekly_email(df: pd.DataFrame, engineers: list[str], week_start, app_u
         f'<tbody>{body_rows}</tbody></table>'
     )
 
-    body = _email_shell("Weekly Engineers Shift Rota", subtitle, legend_html + table_html, app_url)
+    greeting = _greeting_html(
+        "Shift Engineers",
+        f"Please find below the rota from <strong>{monday:%A, %d %B %Y}</strong> "
+        f"to <strong>{sunday:%A, %d %B %Y}</strong>.",
+    )
+    title = "Weekly Engineers Shift Rota" if n_days == 7 else "Engineers Shift Rota"
+    body = _email_shell(
+        title, subtitle,
+        greeting + legend_html + table_html + _closing_html(), app_url,
+    )
     return subject, text, body
+
+
+def build_weekly_email(df: pd.DataFrame, engineers: list[str], week_start, app_url: str | None = None):
+    """Return (subject, plain_text, html) for the full week rota (Monday to Sunday)."""
+    s = pd.Timestamp(week_start)
+    monday = s - pd.Timedelta(days=s.weekday())
+    sunday = monday + pd.Timedelta(days=6)
+    return build_range_email(df, engineers, monday, sunday, app_url)
 
 
 def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int = 7, app_url: str | None = None):
@@ -546,7 +621,12 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
     subject = f"Your Shift Schedule ({s:%d %b} - {e:%d %b %Y}) - {engineer}"
     subtitle = f"Assigned Rota for {engineer} ({s:%d %b %Y} to {e:%d %b %Y})"
 
-    lines = [f"Hi {engineer},", "", f"Here is your shift rota from {s:%d %b %Y} to {e:%d %b %Y}:", ""]
+    lines = [
+        f"Dear {engineer},",
+        "",
+        f"Please find below your rota from {s:%A, %d %B %Y} to {e:%A, %d %B %Y}.",
+        "",
+    ]
     rows_html = ""
     for idx, r in enumerate(sub_df.itertuples()):
         lab, col, fg, _ = SHIFTS[r.code]
@@ -568,12 +648,20 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
         lines.append("  No shifts scheduled in this window.")
         rows_html = '<tr><td colspan="3" style="padding:14px;color:#64748B;font-size:13px;">No shifts scheduled in this date window.</td></tr>'
 
+    lines += [
+        "",
+        "Kindly plan your duties accordingly. In case of any change or swap, please inform the shift in-charge in advance.",
+        "",
+        "Best regards,",
+        "Shift Engineer Rota",
+    ]
     if app_url:
         lines += ["", f"View live dashboard: {app_url}"]
 
-    intro_html = (
-        f'<p style="margin:0 0 14px 0;font-size:14px;color:#1E293B;line-height:1.5;">'
-        f'Hello <strong>{html.escape(engineer)}</strong>, please find your upcoming shift schedule below:</p>'
+    intro_html = _greeting_html(
+        engineer,
+        f"Please find below your rota from <strong>{s:%A, %d %B %Y}</strong> "
+        f"to <strong>{e:%A, %d %B %Y}</strong>.",
     )
     table_html = (
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
@@ -586,7 +674,10 @@ def build_personal_email(df: pd.DataFrame, engineer: str, start_day, days: int =
         f'<tbody>{rows_html}</tbody></table>'
     )
 
-    body = _email_shell(f"Shift Schedule: {engineer}", subtitle, intro_html + table_html, app_url)
+    body = _email_shell(
+        f"Shift Schedule: {engineer}", subtitle,
+        intro_html + table_html + _closing_html(), app_url,
+    )
     return subject, "\n".join(lines), body
 
 
