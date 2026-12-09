@@ -361,7 +361,7 @@ def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None
         # Header Banner (Table-based for full Outlook desktop support)
         '<tr><td style="background-color:#1F3864;padding:22px 28px;border-bottom:4px solid #1B7F8C;">'
         '<div style="font-size:11px;font-weight:700;letter-spacing:1.2px;text-transform:uppercase;color:#8ED1DC;margin-bottom:4px;">'
-        'Plant Operations &bull; Urea &amp; Ammonia Unit</div>'
+        'Plant Operations &bull; Urea Unit</div>'
         f'<div style="font-size:21px;font-weight:700;color:#ffffff;line-height:1.25;">{html.escape(title)}</div>'
         f'<div style="font-size:13px;color:#D8E2F0;margin-top:5px;">{html.escape(subtitle)}</div>'
         '</td></tr>'
@@ -373,7 +373,7 @@ def _email_shell(title: str, subtitle: str, inner_html: str, app_url: str | None
         '<tr><td align="center" style="padding:18px 28px 22px 28px;">'
         '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-top:1px solid #E2E8F0;padding-top:14px;">'
         '<tr><td align="center" style="font-size:12px;color:#64748B;line-height:1.5;text-align:center;">'
-        'Sent automatically by <strong style="color:#1F3864;">Shift Engineer Rota</strong><br>'
+        'Sent automatically by <strong style="color:#1F3864;">Shift Rota System </strong><br>'
         'Created by <a href="https://www.linkedin.com/in/wikitunio" target="_blank" '
         'style="color:#1F3864;font-weight:700;text-decoration:none;">Waqar Ahmed Tunio</a> '
         '(<a href="mailto:ahmed.waqar@agritech.com.pk" style="color:#64748B;text-decoration:none;">ahmed.waqar@agritech.com.pk</a>)'
