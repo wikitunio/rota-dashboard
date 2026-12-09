@@ -3,19 +3,16 @@ name: Keep Streamlit app awake
 # Streamlit Community Cloud puts an app to sleep after a period with no
 # visitors. This job pings the live app every 20 minutes so it stays warm
 # and loads instantly for the team, instead of showing the "waking up" screen.
-#
 # Setup (one time, in GitHub):
 #   1. Go to the repo -> Settings -> Secrets and variables -> Actions -> New repository secret
 #   2. Name:  APP_URL
 #      Value: your full Streamlit app URL, e.g. https://engineers-shift-rota.streamlit.app
 #   3. Go to Actions -> "Keep Streamlit app awake" -> Run workflow, to test it once.
 # No other secret is needed for this job.
-
 on:
   schedule:
-    - cron: "*/20 * * * *"   # every 20 minutes
-  workflow_dispatch:        # lets you run it manually from the Actions tab
-
+    - cron: "*/20 * * * *" # every 20 minutes
+  workflow_dispatch: # lets you run it manually from the Actions tab
 jobs:
   ping:
     runs-on: ubuntu-latest
@@ -30,10 +27,7 @@ jobs:
           fi
           echo "Pinging $APP_URL ..."
           # Follow redirects, allow up to 120s for a cold start, retry once.
-          curl -fsSL --max-time 120 --retry 1 -A "rota-keepalive/1.0" \
-            "$APP_URL" -o /tmp/app.html \
-            -w "App page: HTTP %{http_code}, %{size_download} bytes, %{time_total}s\n"
+          curl -fsSL -c /tmp/cookies.txt -b /tmp/cookies.txt --max-time 120 --retry 1 -A "rota-keepalive/1.0" "$APP_URL" -o /tmp/app.html -w "App page: HTTP %{http_code}, %{size_download} bytes, %{time_total}s\n"
           # Health endpoint as a second, lighter check (do not fail the job if it is unavailable).
-          curl -fsSL --max-time 60 "$APP_URL/_stcore/health" -o /dev/null \
-            -w "Health endpoint: HTTP %{http_code}\n" || echo "Health endpoint did not respond — app page check above is what matters."
+          curl -fsSL -c /tmp/cookies.txt -b /tmp/cookies.txt --max-time 60 "$APP_URL/_stcore/health" -o /dev/null -w "Health endpoint: HTTP %{http_code}\n" || echo "Health endpoint did not respond — app page check above is what matters."
           echo "Keep-alive ping finished."
